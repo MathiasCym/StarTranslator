@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "language": "zh-Hant-TW",
+  "entries": [
+    {
+      "zh": "网口",
+      "english": "Ethernet port",
+      "translation": "網路連接埠",
+      "note": "本词指接口。接口速率 Gbps 与可带载像素数是不同参数，不能相互替换；复合词按实际语境翻译，保留原型号和速率。",
+      "variants": [
+        "網路埠",
+        "連接埠"
+      ],
+      "machine_variants": [],
+      "wrong_variants": [],
+      "priority": 1,
+      "category": "term"
+    }
+  ]
+}
