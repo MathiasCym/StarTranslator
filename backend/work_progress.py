@@ -25,12 +25,17 @@ BUDGETS = {
     },
 }
 
+OFFLINE_COMBINED = {'preparing': (0, 2), 'translate': (2, 70), 'layout': (72, 4),
+    'check': (76, 12), 'replace': (88, 4), 'final_layout': (92, 2), 'write': (94, 2),
+    'preflight_output': (96, 1), 'validate': (96, 1), 'final_audit': (97, 1),
+    'publish': (98, 1), 'export': (98, 1)}
+
 LABELS = {
     'terminology': '术语逐项复核', 'replace': '自动应用已校验修改',
     'format_source': '原稿页面渲染', 'format_output': '译稿页面渲染',
     'format_model_0': '逐页格式检查', 'format_adjust': '安全调整排版',
-    'format_rerender': '调整后重新渲染', 'format_model_1': '第二轮格式复核',
-    'format_model_2': '第三轮格式复核', 'validate': '输出完整性复查',
+    'format_rerender': '渲染有变化的页面', 'format_model_1': '调整页复核',
+    'format_model_2': '调整页复核', 'validate': '输出完整性复查',
     'preflight_output': '输出结构复查', 'final_layout': '调整最终排版',
     'final_audit': '最终文件逐页复查', 'publish': '保存已验证文件',
 }
@@ -39,8 +44,8 @@ UNITS = {'terminology': '组', 'replace': '处', 'image_text': '张', 'output_ch
 
 
 class WorkProgress:
-    def __init__(self, kind, paths):
-        self.ranges = BUDGETS[kind]
+    def __init__(self, kind, paths, *, offline=False):
+        self.ranges = OFFLINE_COMBINED if offline and kind == 'translate_review' else BUDGETS[kind]
         # Independent proofreading reports one aggregate segment count.
         self.file_count = 1 if kind == 'check' else max(1, len(paths))
         self.done = {}

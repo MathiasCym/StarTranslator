@@ -95,6 +95,7 @@ function startBackend() {
     const child = backendProc = spawn(python, [script, '--port', '0'], {
       cwd: root,
       env: { ...process.env, NOVATERM_DATA_DIR: app.getPath('userData'), STAR_RESOURCE_DIR: process.resourcesPath,
+        ...(previewBuild ? { STAR_OFFLINE_ARCHIVES: path.join(path.dirname(app.getPath('userData')), 'offline-pack-archives') } : {}),
         STAR_ELECTRON_EXECUTABLE:process.execPath,STAR_ELECTRON_APP:__dirname },
       windowsHide: true,
     })
@@ -358,7 +359,7 @@ ipcMain.handle('api', async (_evt, { method, path: apiPath, body }) => {
       headers: payload
         ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
         : {},
-      timeout: 600000,
+      timeout: apiPath === '/api/offline/languages' && writing ? 1800000 : 600000,
     }, (res) => {
       let data = ''
       res.on('data', (c) => { data += c })
@@ -388,6 +389,7 @@ ipcMain.handle('open-file', async (_evt, filePath) => {
 })
 
 ipcMain.handle('pick-files', () => pickCustom({ title: '选择要处理的文档', mode: 'open', multiple: true, extensions: require('./renderer/document-input').extensions }))
+ipcMain.handle('pick-offline-pack', () => pickCustom({ title: '选择离线语言包', mode: 'open', multiple: false, extensions: ['zip'] }))
 ipcMain.handle('pick-glossary', () => pickCustom({ title: '选择术语表', mode: 'open', multiple: true, extensions: ['xlsx', 'xlsm', 'csv', 'tsv', 'json'] }))
 ipcMain.handle('export-glossary-path', async (_evt, format) => {
   if (!['json','xlsx'].includes(format)) throw new Error('请选择词库文件或 Excel 格式。')

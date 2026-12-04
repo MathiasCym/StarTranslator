@@ -128,7 +128,8 @@ def policy(stage):
     names = ['writing_policy.py', 'document_context.py', 'pptx_content.py', 'llm/client.py', 'text_integrity.py',
              'document_translation_core.py','document_parallel.py','llm/transport_recovery.py','review_format.py']
     if stage.startswith('review') or stage=='terminology-review':names+=['glossary/language_pairs.py','glossary/catalog.py']
-    if stage in ('translation-multi','review-multi'):
+    if stage=='offline-translation':names+=['offline_translation.py','offline_packs.py','translation_policy.py','replacer/styled_text.py']
+    elif stage in ('translation-multi','review-multi'):
         names+=['multilingual_documents.py','multilingual_quality.py','text_languages.py','formats.py','replacer/styled_text.py','extract/office.py','replacer/pptx_package.py','document_translation_policy.py']
     elif stage=='terminology-review':names+=['terminology_review.py','text_languages.py']
     elif stage in ('translation-zh', 'review-zh'):names+=['reverse_translation.py','reverse_entities.py','reverse_validation.py','text_translation.py','formats.py','pdf_reflow.py','pdf_links.py','replacer/styled_text.py','extract/office.py','replacer/pptx_package.py']

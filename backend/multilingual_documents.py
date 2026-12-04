@@ -202,6 +202,7 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
     from .replacer.pptx_layout import capture_layout,fit_document
     from .replacer.pptx_style_manifest import capture_styles,verify_styles
     from .pptx_visual_review import review_pptx
+    from .parameter_notation import is_pptx_field
     src,dst=languages.pair(direction);direction=languages.direction(src,dst)
     if direction in languages.LEGACY:raise ValueError('中英处理应使用既有专用流程。')
     cancel=cancel or threading.Event();client=client or LLMClient()
@@ -223,12 +224,14 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
     inline={g[0]:[by_segment[loc] for loc in g if loc in by_segment]
             for g in getattr(document,'_star_inline_groups',[]) if g[0] in by_segment}
     consumed={s.locator for group in inline.values() for s in group[1:]}
+    is_ppt=Path(path).suffix.lower()=='.pptx';mode=translation_mode if is_ppt else 'faithful'
     todo=[(s,inline.get(s.locator,[s])) for s in segments if s.editable and s.locator not in consumed
           and any(any(c.isalpha() for c in text.prose(m.text)) for m in inline.get(s.locator,[s]))]
+    if is_ppt:
+        todo=[(s,members) for s,members in todo if not is_pptx_field(''.join(m.text for m in members))]
     if not todo and not (Path(path).suffix.lower()=='.pdf' and getattr(document.document,'_star_pdf_images',[])):
         raise ValueError('未发现可翻译的可编辑文字或 PDF 图片。')
     total=sum(len(group) for _,group in todo);processed=0
-    is_ppt=Path(path).suffix.lower()=='.pptx';mode=translation_mode if is_ppt else 'faithful'
     original=capture_layout(document,list(by_segment)) if is_ppt else None
     styles=capture_styles(paragraphs) if is_ppt else None
     baseline=officecli_bridge.inspect(path,cancel=cancel) if is_ppt else None
@@ -472,8 +475,9 @@ def check_segments(segments,glossary,use_llm=True,*,client=None,cancel=None,prog
     if dst not in languages.LANGUAGES:raise ValueError('不支持的文档校对语言。')
     cancel=cancel or threading.Event();client=(client or LLMClient()) if use_llm else None
     from .text_integrity import command_literal
+    from .parameter_notation import is_fixed_pptx_parameter
     editable=[s for s in segments if s.editable and not command_literal(s.text)
-        and any(c.isalpha() for c in text.prose(s.text))]
+        and not is_fixed_pptx_parameter(s) and any(c.isalpha() for c in text.prose(s.text))]
     from .review_format import attach,hints,normalize_suggestion
     attach(editable)
     if aligned_sources is None and hasattr(references,'aligned_sources'):

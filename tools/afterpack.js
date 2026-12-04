@@ -24,6 +24,11 @@ exports.default = async function afterPack(context) {
   }
   const exe = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.exe`)
   if (!fs.existsSync(exe)) return
+  const resources = path.join(context.appOutDir, 'resources')
+  const backend = path.join(resources, 'app.asar.unpacked')
+  execFileSync(path.join(resources, 'python-runtime', 'python.exe'), ['-B','-c',
+    'import sys; sys.path.insert(0, sys.argv[1]); from backend.offline_translation import ready; ready("zh-CN", "en-US"); ready("en-US", "zh-CN"); ready("zh-CN", "zh-Hant-TW"); ready("zh-Hant-TW", "zh-CN")', backend],
+    { env: { ...process.env, STAR_RESOURCE_DIR: resources }, stdio: 'inherit' })
 
   const rcedit = path.join(__dirname, 'bin', 'rcedit-x64.exe')
   const ico = path.join(__dirname, '..', 'build', 'icon.ico')

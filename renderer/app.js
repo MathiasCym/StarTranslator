@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id)
-const state = { mode: 'check', files: [], references: [], pairs: {}, report: null, selected: new Set(),
+const state = { mode: 'translate', files: [], references: [], pairs: {}, report: null, selected: new Set(),
   direction: localStorage.getItem('nova.direction') || 'zh-en',
+  offlineDirection: localStorage.getItem('nova.offlineDirection') || 'zh-en',
   outputDir: localStorage.getItem('nova.exportDir') || '', job: null, busy: false, outputs: [], edits: {}, exportRecords: [], savedReviewFiles: new Set() }
 let lastSequence = -1, modelProvider = 'compatible'
 let currentVersion = '', changelogLoaded = false
@@ -29,6 +30,7 @@ function textSurface(open) {
   return true
 }
 const textEditor = window.StarTextTranslation.mount({ button: $('openTextTranslation'), host: $('textWorkspace'), request: callApi, prefix: '/api/jobs', languagesPath:'/api/text/languages',
+  openLanguagePacks,
   onOpen: () => textSurface(true), onClose: () => textSurface(false), ready: async () => {
     for (let attempt = 0; attempt < 60; attempt++) { if (await window.api.backendPort()) return; await delay(500) }
     throw Error('本地服务尚未就绪，请稍后重新打开文本翻译。')
@@ -130,12 +132,15 @@ function setMode(mode) {
   const languageName = StarDocumentLanguages.names[mode === 'check' ? targetLanguage : sourceLanguage]
   $('dropTitle').textContent = mode === 'check' ? '添加' + (targetLanguage === 'en-US' ? '英文' : languageName) + '译文' : '添加原稿'
   StarDocumentLanguages.configure($('documentDirection'),'check',state.direction)
-  StarDocumentLanguages.configurePair($('documentSource'),$('documentTarget'),state.direction)
+  configureDocumentPair()
   $('documentCheckLanguage').hidden = mode !== 'check'
   $('documentTranslationLanguages').hidden = mode !== 'translate'
+  $('documentEngineField').hidden = mode !== 'translate'
   $('llmOption').hidden = mode !== 'check'
   $('translationOptions').hidden = mode !== 'translate' || !state.files.some(path => /\.pptx$/i.test(path))
   $('runBtn').textContent = mode === 'check' ? '开始校对' : '开始翻译'
+  $('runBtn').classList.toggle('primary', mode === 'check')
+  $('runBtn').classList.toggle('ghost', mode === 'translate')
   $('runCombined').hidden = mode !== 'translate'
   showWorkspace()
 }
@@ -147,12 +152,20 @@ $('documentDirection').onchange = () => {
   localStorage.setItem('nova.direction', state.direction); setMode(state.mode)
 }
 function changeDocumentLanguages() {
-  const [previousSource]=StarDocumentLanguages.pair(state.direction)
+  const offline=$('documentEngineOffline').checked
+  const key=offline?'offlineDirection':'direction'
+  const [previousSource]=StarDocumentLanguages.pair(state[key])
   const source=$('documentSource').value
   let target=$('documentTarget').value
   if (source===target) target=previousSource!==source ? previousSource : Object.keys(StarDocumentLanguages.names).find(code=>code!==source)
-  state.direction=StarDocumentLanguages.direction(source,target)
-  localStorage.setItem('nova.direction',state.direction);setMode(state.mode)
+  target=StarDocumentLanguages.preferredTarget(source,target,offline)
+  state[key]=StarDocumentLanguages.direction(source,target)
+  localStorage.setItem('nova.'+key,state[key]);setMode(state.mode)
+}
+function configureDocumentPair() {
+  const offline=$('documentEngineOffline').checked
+  const key=offline?'offlineDirection':'direction'
+  state[key]=StarDocumentLanguages.configurePair($('documentSource'),$('documentTarget'),state[key],offline)
 }
 $('documentSource').onchange=changeDocumentLanguages
 $('documentTarget').onchange=changeDocumentLanguages
@@ -236,7 +249,10 @@ function renderFiles() {
   const hasPresentation = state.files.some(path => /\.pptx$/i.test(path))
   $('speakerNotesOption').hidden = !hasPresentation
   if (!hasPresentation) $('includePptNotes').checked = false
-  $('translationOptions').hidden = state.mode !== 'translate' || !hasPresentation
+  const offline = $('documentEngineOffline').checked
+  $('openDocumentLanguagePacks').hidden = !offline
+  $('documentOfflineNotice').hidden = !offline || state.mode !== 'translate'
+  $('translationOptions').hidden = state.mode !== 'translate' || !hasPresentation || offline
   if (!hasPresentation) {
     document.querySelector('[name=translationMode][value=faithful]').checked = true
     $('translationOptions').querySelector('.translation-help-button').setAttribute('aria-expanded', 'false')
@@ -246,6 +262,7 @@ function renderFiles() {
   $('dropzone').classList.toggle('compact', !!state.files.length)
   $('runBtn').disabled = !state.files.length || state.busy
   $('runCombined').disabled = !state.files.length || state.busy
+  $('runCombined').title = offline ? '离线翻译并用本机词库校对术语' : ''
   $('filelist').innerHTML = state.files.map((path, i) => `<li><div class="ico ${/\.docx$/i.test(path) ? 'doc' : 'ppt'}">${esc(path.split('.').pop().toUpperCase())}</div><div class="file-copy"><div class="fname">${esc(basename(path))}</div><div class="fpath">${esc(path)}</div></div><select data-pair="${i}" aria-label="对应原文或对照稿"><option value="">不指定对应稿</option>${state.references.filter(r => r !== path).map(r => `<option value="${esc(r)}"${state.pairs[path] === r ? ' selected' : ''}>${esc(basename(r))}</option>`).join('')}</select><button class="btn ghost sm" data-remove="${i}" aria-label="移除文件">×</button></li>`).join('')
   $('filelist').querySelectorAll('[data-remove]').forEach(button => { button.onclick = () => { state.files.splice(Number(button.dataset.remove), 1); renderFiles() } })
   $('filelist').querySelectorAll('[data-pair]').forEach(select => { select.onchange = () => { state.pairs[state.files[Number(select.dataset.pair)]] = select.value } })
@@ -274,6 +291,7 @@ async function chooseOutputLocation() {
   finally { renderOutputLocation() }
 }
 $('outputLocation').onchange = chooseOutputLocation
+$('documentEngineChoice').onchange = () => { configureDocumentPair(); renderFiles() }
 const dropzone = $('dropzone')
 for (const name of ['dragenter', 'dragover']) dropzone.addEventListener(name, event => { event.preventDefault(); dropzone.classList.add('over') })
 for (const name of ['dragleave', 'drop']) dropzone.addEventListener(name, event => { event.preventDefault(); dropzone.classList.remove('over') })
@@ -283,18 +301,21 @@ window.addEventListener('dragover', event => event.preventDefault()); window.add
 function busy(value) {
   if (value) leaveTextSurface()
   state.busy = value
+  $('documentEngineChoice').disabled = value
   $('translationOptions').disabled = value
   $('jobProgressTrack').classList.toggle('active', value)
-  for (const id of ['modeCheck', 'modeTranslate', 'openTextTranslation', 'documentDirection', 'documentSource', 'documentTarget', 'openModel', 'runCombined']) $(id).disabled = value || (id === 'runCombined' && !state.files.length)
+  for (const id of ['modeCheck', 'modeTranslate', 'openTextTranslation', 'documentDirection', 'documentSource', 'documentTarget', 'openModel']) $(id).disabled = value
+  $('runCombined').disabled = value || !state.files.length
   $('jobPanel').hidden = !value; $('runBtn').disabled = value || !state.files.length
   lexiconEditor.documentActivityChanged()
 }
 async function runTask(combined = false, restored = null) {
   if (state.busy || state.choosingOutput || (!restored && !state.files.length)) return
   let kind = restored?.kind || (combined && state.mode === 'translate' ? 'translate_review' : state.mode)
+  const offline = restored ? restored.translation_engine === 'offline' : kind !== 'check' && $('documentEngineOffline').checked
   let combinedOutput = restored?.combined_output || 'both'
   if (kind === 'translate_review' && !restored) {
-    combinedOutput = await chooseCombinedOutput()
+    combinedOutput = await chooseCombinedOutput(offline)
     if (!combinedOutput) return
   }
   const submitted = restored ? {paths:restored.paths,references:restored.references || [],pairs:restored.pairs || {}} : { paths: state.files.slice(), references: state.references.slice(), pairs: { ...state.pairs } }
@@ -306,7 +327,9 @@ async function runTask(combined = false, restored = null) {
   $('liveFindings').hidden = true; $('liveFindings').innerHTML = ''
   $('jobStages').hidden = kind !== 'translate_review'; renderJobPhase({ phase: 'preparing' })
   try {
-    state.job = await callApi('POST', '/api/jobs', restored || { kind, ...submitted, direction: state.direction, translation_mode:document.querySelector('[name=translationMode]:checked').value, combined_output: combinedOutput, use_llm: $('useLlm').checked, include_ppt_notes: $('includePptNotes').checked, workers:$('parallelWork').checked?3:1,output_dir: state.outputDir || null })
+    state.job = await callApi('POST', '/api/jobs', restored || { kind, ...submitted, direction: offline ? state.offlineDirection : state.direction,
+      ...(offline ? {translation_engine:'offline'} : {}),
+      translation_mode:document.querySelector('[name=translationMode]:checked').value, combined_output: combinedOutput, use_llm: !offline && $('useLlm').checked, include_ppt_notes: $('includePptNotes').checked, workers:$('parallelWork').checked?3:1,output_dir: state.outputDir || null })
     let failures = 0
     while (['queued','running'].includes(state.job.status)) {
       await delay(600)
@@ -335,7 +358,8 @@ async function runTask(combined = false, restored = null) {
     } else { showWorkspace(); toast(state.job.message) }
   } catch (error) { showTaskFailure(error) } finally { busy(false); renderFiles() }
 }
-function chooseCombinedOutput() {
+function chooseCombinedOutput(offline) {
+  $('combinedOutputHint').textContent = offline ? '离线翻译后，用本机词库校对术语并保存。' : '完成翻译、术语校对和格式检查后直接保存。'
   state.choosingOutput = true; $('combinedOutputModal').hidden = false
   return new Promise(resolve => {
     const finish = value => { $('combinedOutputModal').hidden = true; state.choosingOutput = false; resolve(value) }
@@ -642,7 +666,8 @@ function showTranslation(result, cancelled) {
   $('translationNotice').textContent = !result.outputs.length ? '尚未生成译文，未完成的原因见下方。' : resumable ? '可用译文已保存，待处理的位置列在下方。' : '译文已保存，原稿保留。'
   if(result.automatic_combined&&!cancelled&&result.outputs.length){
     const finalSaved=result.outputs.every(o=>o.auto_exported)&&!result.errors.length
-    $('translationTitle').textContent=!finalSaved?'高精度翻译未全部保存 · 可用译稿已保留':resumable?'高精度翻译已保存':'高精度翻译完成'
+    const label = result.translation_engine === 'offline' ? '离线翻译并校对' : '高精度翻译'
+    $('translationTitle').textContent=!finalSaved?`${label}未全部保存 · 可用译稿已保留`:resumable?`${label}已保存`:`${label}完成`
     const remaining=untranslated?`仍有 ${untranslated} 处正文未译，可继续补译。`:resumable?'部分检查尚未完成，可继续检查。':pending?'版式和审校提示可在下方查看。':''
     $('translationNotice').textContent=finalSaved?`最终文件已保存，已自动应用 ${result.automatic_summary?.applied||0} 处修改。`+remaining:'可打开已保留的文件，查看下方原因。'
   }
@@ -942,6 +967,93 @@ function resetProfileForm() {
   if (!$('modelPage').hidden) $('modelProfileName').focus({ preventScroll: true })
 }
 action('profileNew', async () => { if (await profileGuard()) resetProfileForm() })
+function languagePackSize(bytes) {
+  if (!bytes) return ''
+  return bytes >= 1024 ** 3 ? `约 ${(bytes / 1024 ** 3).toFixed(2)} GiB` : `约 ${Math.round(bytes / 1024 ** 2)} MiB`
+}
+function renderOfflineLanguages(value) {
+  const bundled = value.languages.find(row => row.default)
+  const packRows = value.languages.filter(row => !row.default).map(row =>
+    `<li class="offline-language-row"><div class="offline-language-info"><strong>${esc(row.name)}</strong><span>${esc(row.directions)} · ${languagePackSize(row.bytes)}</span></div>
+      ${row.ready ? '<span class="offline-language-installed">已安装</span>' :
+        `<button type="button" class="btn primary sm" data-offline-install="${esc(row.code)}" data-language-name="${esc(row.name)}"${row.local ? ' data-local' : ''}${row.needs_archive ? ' data-needs-archive' : ''} aria-label="${row.local ? '安装' : '下载并安装'}${esc(row.name)}语言包">${row.needs_archive ? '选择 ZIP' : row.local ? '安装' : '下载'}</button>`}</li>`
+  ).join('')
+  $('offlineLanguageRows').innerHTML = `${bundled ? `<section class="offline-language-optional" aria-labelledby="bundledLanguagesTitle"><h4 id="bundledLanguagesTitle">内置</h4>
+    <ul class="offline-language-bundled">
+      <li class="offline-language-row"><div class="offline-language-info"><strong>${esc(bundled.name)} ↔ 英语</strong><span>${languagePackSize(bundled.bytes)}</span></div>${bundled.ready ? '<span class="offline-language-installed">已安装</span>' : '<span>资源缺失</span>'}</li>
+      <li class="offline-language-row"><strong>简体中文 ↔ 繁体中文</strong>${value.chinese_conversion ? '<span class="offline-language-installed">无需下载</span>' : '<span>组件缺失</span>'}</li>
+    </ul></section>` : ''}
+    ${packRows ? `<section class="offline-language-optional" aria-labelledby="optionalLanguagesTitle"><h4 id="optionalLanguagesTitle">可选语言包</h4>
+      <ul>${packRows}</ul></section>` : ''}`
+  $('offlineLanguageStatus').textContent = ''
+}
+let offlineInstallBusy=false, offlinePacksLoading=false
+async function openLanguagePacks() {
+  const dialog = $('offlineLanguagePacks')
+  if (dialog.open) return
+  dialog.showModal()
+  if (offlineInstallBusy || offlinePacksLoading) return
+  offlinePacksLoading = true
+  $('offlineLanguageRows').replaceChildren()
+  $('offlineLanguageStatus').textContent = '正在读取语言包…'
+  try { renderOfflineLanguages(await callApi('GET','/api/offline/languages')) }
+  catch (error) { $('offlineLanguageStatus').textContent=error.message }
+  finally { offlinePacksLoading = false }
+}
+action('openDocumentLanguagePacks', openLanguagePacks)
+action('closeLanguagePacks', () => $('offlineLanguagePacks').close())
+$('offlineLanguageRows').addEventListener('click',async event => {
+  const button=event.target.closest('[data-offline-install]')
+  if (!button || offlineInstallBusy) return
+  offlineInstallBusy=true
+  const { offlineInstall: code, languageName } = button.dataset
+  const packName = `${languageName}语言包`
+  const local = button.hasAttribute('data-local')
+  const needsArchive = button.hasAttribute('data-needs-archive')
+  const buttons=$('offlineLanguageRows').querySelectorAll('button')
+  buttons.forEach(control=>control.disabled=true)
+  const bar = $('offlineLanguageProgress')
+  const percentLabel = $('offlineLanguagePercent')
+  const status = $('offlineLanguageStatus')
+  const downloadBox = $('offlineLanguageDownload')
+  const updateProgress = async () => {
+    try {
+      const languages = await callApi('GET','/api/offline/languages')
+      const progress = languages.download
+      if (offlineInstallBusy && button.isConnected && progress?.code === code) {
+        const percent = Math.min(100, Math.floor(progress.downloaded_bytes * 100 / progress.bytes))
+        bar.value = percent
+        percentLabel.textContent = `${percent}%`
+        const stage = progress.phase === 'installing' ? '安装' : progress.phase === 'verifying' ? '校验' : '下载'
+        const message = `正在${stage}${packName}…`
+        if (status.textContent !== message) status.textContent = message
+      }
+    } catch (_) {}
+  }
+  let timer
+  try {
+    const body = {code}
+    if (needsArchive) {
+      const [archive] = await window.api.pickOfflinePack()
+      if (!archive) return
+      body.archive = archive
+    }
+    button.textContent = '安装中…'
+    bar.setAttribute('aria-label', `${packName}${local ? '安装' : '下载'}进度`)
+    bar.value = 0
+    percentLabel.textContent = '0%'
+    status.textContent = `正在${local ? '安装' : '下载'}${packName}…`
+    downloadBox.hidden = false
+    timer = setInterval(updateProgress, 750)
+    updateProgress()
+    const languages = await callApi('POST','/api/offline/languages',body)
+    renderOfflineLanguages(languages)
+    const installed = languages.languages.find(row => row.code === code)
+    if (installed?.ready) status.textContent = `已安装${packName}。`
+  }
+  catch (error) { button.textContent = needsArchive ? '选择 ZIP' : '重试'; status.textContent = error.message }
+  finally { clearInterval(timer); downloadBox.hidden = true; offlineInstallBusy=false; buttons.forEach(control=>control.disabled=false) }
+})
 action('openModel', async () => {
   setWorkArea('models')
   if (profileDirty() || profileBusy) return

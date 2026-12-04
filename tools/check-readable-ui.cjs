@@ -50,13 +50,18 @@ server.listen(0,'127.0.0.1',async()=>{
  try{
   const port=server.address().port;process.env.NOVATERM_LLM_PROVIDER='compatible';process.env.NOVATERM_LLM_BASE_URL=`http://127.0.0.1:${port}/v1`;process.env.NOVATERM_LLM_MODEL='ui-only';process.env.NOVATERM_LLM_API_KEY=''
   require(path.join(root,'main.js'))
-  ipcMain.removeHandler('startup-update-notice');ipcMain.handle('startup-update-notice',()=>{notices++;return {version:'2.0.7',highlights:['放大文字并优化布局','<img src=x onerror=alert(1)>']}})
+  let desktop
+  ipcMain.removeHandler('startup-update-notice');ipcMain.handle('startup-update-notice',event=>{
+   if(event.sender!==desktop?.webContents)return null
+   notices++
+   return {version:'2.0.7',highlights:['放大文字并优化布局','<img src=x onerror=alert(1)>']}
+  })
   ipcMain.removeHandler('ignore-update-notice');ipcMain.handle('ignore-update-notice',(_e,v)=>ignored.push(v))
   ipcMain.removeHandler('check-updates');ipcMain.handle('check-updates',()=>{updateChecks++;return {currentVersion:'2.0.6',newVersion:'2.0.7',phase:'available',canDownload:true,message:'发现新版本',notes:'测试说明'}})
   await app.whenReady()
   const display=require('electron').screen.getPrimaryDisplay(),{defaultWindowSize,referenceZoom}=require('../lib/window-size'),size=defaultWindowSize(display.workArea,display.scaleFactor),zoom=referenceZoom(display.scaleFactor,display.workArea)
   result.displays=require('electron').screen.getAllDisplays().map(({workArea,scaleFactor})=>({workArea,scaleFactor}))
-  const desktop=new BrowserWindow({show:false,...size,frame:false,webPreferences:{zoomFactor:zoom,preload:path.join(root,'preload.js'),offscreen:true,contextIsolation:true,nodeIntegration:false}})
+  desktop=new BrowserWindow({show:false,...size,frame:false,webPreferences:{zoomFactor:zoom,preload:path.join(root,'preload.js'),offscreen:true,contextIsolation:true,nodeIntegration:false}})
   const setViewport=async(w,h)=>{
    if(desktop.isMaximized()){desktop.unmaximize();await wait(100)}
    desktop.setContentSize(Math.round(w*zoom),Math.round(h*zoom))
@@ -92,7 +97,12 @@ server.listen(0,'127.0.0.1',async()=>{
   desktop.webContents.setZoomFactor(zoom)
   const run=code=>desktop.webContents.executeJavaScript(code),snap=async(name)=>{desktop.webContents.invalidate();await wait(350);const target=path.join(qaDir,`${name}.png`);assert(frame,'offscreen frame missing');fs.writeFileSync(target,frame.toPNG());result.screenshots.push(target)}
   assert.equal(await run("Boolean(document.querySelector('[data-theme-toggle]'))"),false)
-  const layout=()=>run(`(()=>{const main=document.querySelector('body>main'),aside=document.querySelector('.task-options'),r=$('runBtn').getBoundingClientRect(),top=document.querySelector('.topbar').getBoundingClientRect(),list=$('filelist'),row=list.querySelector('li');return {width:innerWidth,height:innerHeight,mainScroll:main.scrollHeight-main.clientHeight,asideScroll:aside.scrollHeight-aside.clientHeight,run:{top:r.top,bottom:r.bottom},horizontal:document.documentElement.scrollWidth-innerWidth,topbar:top.height,topbarScroll:document.querySelector('.topbar').scrollWidth-innerWidth,bodyFont:parseFloat(getComputedStyle(document.body).fontSize),buttonFont:parseFloat(getComputedStyle($('runBtn')).fontSize),fileRows:row?list.clientHeight/row.getBoundingClientRect().height:0}})()`)
+  assert.equal(await run("state.mode"),'translate')
+  assert.equal(await run("$('modeTranslate').getAttribute('aria-pressed')"),'true')
+  assert.equal(await run("$('modeCheck').getAttribute('aria-pressed')"),'false')
+  assert(await run("$('documentCheckLanguage').hidden && !$('documentTranslationLanguages').hidden"))
+  assert(await run("$('runBtn').matches('.ghost:disabled') && $('runCombined').matches('.primary:disabled:not([hidden])')"))
+  const layout=()=>run(`(()=>{const main=document.querySelector('body>main'),aside=document.querySelector('.task-options'),button=$(state.mode==='translate'?'runCombined':'runBtn'),r=button.getBoundingClientRect(),top=document.querySelector('.topbar').getBoundingClientRect(),list=$('filelist'),row=list.querySelector('li');return {width:innerWidth,height:innerHeight,mainScroll:main.scrollHeight-main.clientHeight,asideScroll:aside.scrollHeight-aside.clientHeight,run:{top:r.top,bottom:r.bottom},horizontal:document.documentElement.scrollWidth-innerWidth,topbar:top.height,topbarScroll:document.querySelector('.topbar').scrollWidth-innerWidth,bodyFont:parseFloat(getComputedStyle(document.body).fontSize),buttonFont:parseFloat(getComputedStyle(button).fontSize),fileRows:row?list.clientHeight/row.getBoundingClientRect().height:0}})()`)
   await run("Object.defineProperty(document,'hidden',{get:()=>false});document.hasFocus=()=>true;setWorkArea('models')")
   await wait(2300);assert.equal(await run("$('updateNoticeDialog').open"),false)
   await run("setWorkArea('documents')");await wait(200)
@@ -102,12 +112,13 @@ server.listen(0,'127.0.0.1',async()=>{
   assert.deepEqual(ignored,['2.0.7']);assert.equal(notices,1);assert.equal(await run("$('updateNoticeDialog').open"),false);result.checks.push('daily notice deferred on model settings; plain text; version opt-out')
   const directionState=()=>run("({mode:state.mode,value:$('documentDirection').value,label:$('documentDirectionLabel').textContent,options:[...$('documentDirection').options].map(o=>o.textContent)})")
   const documentNames=['简体中文','英语','繁体中文','日语','韩语']
+  await run("$('modeCheck').click()")
+  assert(await run("$('runBtn').matches('.primary:not(.ghost)') && $('runCombined').hidden"))
   assert.deepEqual(await directionState(),{mode:'check',value:'zh-en',label:'校对语言',options:documentNames})
   await run("$('documentDirection').value='en-zh';$('documentDirection').dispatchEvent(new Event('change'))")
   assert.deepEqual(await directionState(),{mode:'check',value:'en-zh',label:'校对语言',options:documentNames})
   await desktop.reload();await wait(500)
-  assert.deepEqual(await directionState(),{mode:'check',value:'en-zh',label:'校对语言',options:documentNames})
-  await run("state.files=[];state.references=[];setMode('translate')")
+  assert.equal((await directionState()).mode,'translate')
   const translationPair=()=>run("({source:$('documentSource').value,target:$('documentTarget').value,direction:state.direction,sourceOptions:[...$('documentSource').options].map(o=>o.textContent),targetOptions:[...$('documentTarget').options].map(o=>o.textContent),checkHidden:$('documentCheckLanguage').hidden,pairHidden:$('documentTranslationLanguages').hidden})")
   assert.deepEqual(await translationPair(),{source:'en-US',target:'zh-CN',direction:'en-zh',sourceOptions:documentNames,targetOptions:documentNames,checkHidden:true,pairHidden:false})
   for(const direction of ['en-US>zh-Hant-TW','zh-CN>ja-JP','ja-JP>ko']) {
@@ -122,18 +133,115 @@ server.listen(0,'127.0.0.1',async()=>{
   // Selecting the current target as the new source swaps the previous pair.
   await run("$('documentSource').value='ko';$('documentSource').dispatchEvent(new Event('change'))")
   assert.equal((await translationPair()).direction,'ko>ja-JP')
-  await desktop.reload();await wait(500);await run("setMode('translate')")
+  await desktop.reload();await wait(500)
   assert.equal((await translationPair()).direction,'ko>ja-JP')
   await run("$('documentSource').value='zh-CN';$('documentSource').dispatchEvent(new Event('change'));$('documentTarget').value='en-US';$('documentTarget').dispatchEvent(new Event('change'))")
   assert.equal((await directionState()).value,'zh-en')
   result.checks.push('separate source/target selectors, invalid self-pair guard, swap, persisted reload and independent proofreading language agree')
+  await run("state.files=['C:/qa/offline.pptx'];$('documentEngineOffline').click()")
+  assert.equal(await run("$('documentOfflineNotice').hidden"),false)
+  assert.match(await run("$('documentOfflineNotice').textContent"),/离线翻译可能出现漏译或误译/)
+  assert.deepEqual(await run("({engine:$('documentEngineField').hidden,translate:$('runBtn').disabled,combined:$('runCombined').disabled,options:$('translationOptions').hidden})"),
+    {engine:false,translate:false,combined:false,options:true})
+  assert(await run("$('documentEngineField').parentElement === $('runBtn').parentElement && !document.querySelector('.task-fields').contains($('documentEngineField'))"))
+  await run("$('documentSource').value='ja-JP';$('documentSource').dispatchEvent(new Event('change'))")
+  assert.deepEqual((await translationPair()).targetOptions,['简体中文','英语'])
+  assert.equal(await run("state.offlineDirection"),'ja-JP>en-US')
+  await run("$('documentSource').value='zh-CN';$('documentSource').dispatchEvent(new Event('change'))")
+  assert.deepEqual((await translationPair()).targetOptions,['英语','繁体中文','日语','韩语'])
+  await snap('document-offline-engine')
+  await run("$('openDocumentLanguagePacks').focus();$('openDocumentLanguagePacks').click()")
+  for(let i=0;i<60 && !await run("Boolean($('offlineLanguageRows').children.length)");i++)await wait(100)
+  assert.equal(await run("$('offlineLanguagePacks').matches(':modal')"),true)
+  assert.deepEqual(await run("[...$('offlineLanguageRows').querySelectorAll('[data-offline-install]')].map(button=>button.dataset.offlineInstall)"),['zh-Hant-TW','ja-JP','ko'])
+  assert.match(await run("$('offlineLanguageRows').firstElementChild.textContent"),/简体中文.*英语/)
+  assert.match(await run("$('offlineLanguageRows').firstElementChild.textContent"),/简体中文.*繁体中文.*无需下载/)
+  assert.match(await run("$('optionalLanguagesTitle').parentElement.textContent"),/与简体中文、英语双向直译/)
+  assert.match(await run("$('offlineLanguageRows').firstElementChild.textContent"),/约 \d+ MiB/)
+  const optionalRows=()=>run("[...$('optionalLanguagesTitle').parentElement.querySelectorAll('.offline-language-row')].map(row=>row.innerText.trim())")
+  const initialRows=await optionalRows()
+  assert.equal(initialRows.length,3)
+  assert.equal(initialRows[0],'繁体中文\n与英语双向直译 · 约 139 MiB\n下载')
+  assert.equal(initialRows[1],'日语\n与简体中文、英语双向直译 · 约 485 MiB\n选择 ZIP')
+  assert.equal(initialRows[2],'韩语\n与简体中文、英语双向直译 · 约 367 MiB\n选择 ZIP')
+  assert.equal(await run("$('offlineLanguageDownload').hidden"),true)
+  await snap('offline-language-packs')
+  await run(`(async()=>{const original=callApi, status=await original('GET','/api/offline/languages');
+    window.testLanguageInstall=[];
+    window.testOriginalLanguageApi=original;
+    window.testLanguageTotal=status.languages.find(row=>row.code==='zh-Hant-TW').bytes;
+    window.testLanguageProgress={phase:'downloading',downloaded_bytes:Math.ceil(window.testLanguageTotal * .35)};
+    callApi=async(method,path,body)=>{
+      if(method==='POST' && path==='/api/offline/languages'){
+        window.testLanguageInstall.push(body.code);
+        await new Promise(resolve=>{window.finishTestLanguageInstall=resolve});
+        return {...status,download:null,languages:status.languages.map(row=>row.code===body.code?{...row,ready:true}:row)};
+      }
+      if(method==='GET' && path==='/api/offline/languages')return {...status,download:{code:'zh-Hant-TW',bytes:window.testLanguageTotal,...window.testLanguageProgress}};
+      return original(method,path,body);
+    };
+    document.querySelector('[data-offline-install="zh-Hant-TW"]').click();
+  })()`)
+  await wait(150)
+  assert.deepEqual(await run("({hidden:$('offlineLanguageDownload').hidden,value:$('offlineLanguageProgress').value,number:$('offlineLanguagePercent').textContent})"),{hidden:false,value:35,number:'35%'})
+  await snap('offline-language-packs-progress')
+  await run("window.testLanguageProgress={phase:'verifying',downloaded_bytes:window.testLanguageTotal}");await wait(825)
+  assert.equal(await run("$('offlineLanguageProgress').value"),100)
+  assert.match(await run("$('offlineLanguageStatus').textContent"),/正在校验繁体中文语言包/)
+  await run("window.testLanguageProgress.phase='installing'");await wait(825)
+  assert.match(await run("$('offlineLanguageStatus').textContent"),/正在安装繁体中文语言包/)
+  await run("window.finishTestLanguageInstall();void (callApi=window.testOriginalLanguageApi)");await wait(100)
+  assert.deepEqual(await run('window.testLanguageInstall'),['zh-Hant-TW'])
+  assert.deepEqual(await optionalRows(),[initialRows[0].replace(/下载$/,'已安装'),...initialRows.slice(1)])
+  assert.equal(await run("$('offlineLanguageDownload').hidden"),true)
+  assert.equal(await run("$('offlineLanguageStatus').textContent"),'已安装繁体中文语言包。')
+  await snap('offline-language-packs-installed')
+  const zipFixture = path.join(qaDir, 'StarTranslator-ja-offline.zip')
+  let picked = false
+  ipcMain.removeHandler('pick-offline-pack');ipcMain.handle('pick-offline-pack',()=>{
+   if(picked)return [zipFixture]
+   picked=true
+   return []
+  })
+  const japaneseButton = "document.querySelector('[data-offline-install=ja-JP]')"
+  await run(`(async()=>{const original=callApi, status=await original('GET','/api/offline/languages');
+    window.testPickedPack=null;
+    callApi=async(method,path,body)=>{
+      if(method==='POST' && path==='/api/offline/languages'){
+        window.testPickedPack=body;
+        return {...status,languages:status.languages.map(row=>row.code===body.code?{...row,ready:true}:row)};
+      }
+      return original(method,path,body);
+    };
+  })()`)
+  await run(`${japaneseButton}.click()`);await wait(150)
+  assert.equal(await run(`!${japaneseButton}.disabled && $('offlineLanguageDownload').hidden && !window.testPickedPack`),true)
+  await run(`${japaneseButton}.click()`);await wait(150)
+  assert.deepEqual(await run('window.testPickedPack'),{code:'ja-JP',archive:zipFixture})
+  assert.equal(await run("$('offlineLanguageStatus').textContent"),'已安装日语语言包。')
+  await run('void (callApi=window.testOriginalLanguageApi)')
+  await run("$('closeLanguagePacks').click()")
+  assert.equal(await run("document.activeElement.id"),'openDocumentLanguagePacks')
+  await run("$('documentEngineConfigured').click()")
+  assert.equal(await run("$('documentOfflineNotice').hidden"),true)
+  assert.equal(await run("$('runCombined').disabled"),false)
+  assert(await run("$('runBtn').matches('.ghost:enabled') && $('runCombined').matches('.primary:enabled') && getComputedStyle($('runBtn')).backgroundColor!==getComputedStyle($('runCombined')).backgroundColor"))
+  await snap('startup-translate-primary')
+  assert.equal(await run("$('openDocumentLanguagePacks').hidden"),true)
+  result.checks.push('translation is the startup tab and Translate and Proofread is the primary action; standalone proofreading retains its primary action')
+  result.checks.push('offline pack sizes, download progress, verification, installation, and returning focus')
   assert.equal(desktop.webContents.getZoomFactor(),zoom)
   for(const [w,h] of [[1280,820],[Math.round(size.width/zoom),Math.round(size.height/zoom)],[1600,998],[1175,626],[1101,585],[1024,700],[942,655],[972,560]]){
    desktop.setMinimumSize(Math.floor(600*zoom),Math.floor(500*zoom));await setViewport(w,h);await wait(230)
    await run("state.files=[];renderFiles();$('referencesPanel').open=false")
    const empty=await layout();result.checks.push({empty});assert.equal(empty.horizontal,0,JSON.stringify(empty));assert(empty.mainScroll<3,JSON.stringify(empty));assert(empty.topbarScroll<3,JSON.stringify(empty));assert(empty.bodyFont>=16&&empty.bodyFont<=16.5&&empty.buttonFont<=16.5,JSON.stringify(empty));assert(empty.run.bottom<=h,JSON.stringify(empty))
+   await run("$('documentEngineOffline').click()")
+   const engineLayout=await run("(()=>{const r=$('openDocumentLanguagePacks').getBoundingClientRect(),s=$('documentEngineChoice').getBoundingClientRect(),p=$('documentEngineField').getBoundingClientRect(),start=$('runCombined').getBoundingClientRect();return {buttonWidth:r.width,buttonLeft:r.left,buttonRight:r.right,choiceRight:s.right,fieldRight:p.right,startBottom:start.bottom,height:innerHeight}})()")
+   assert(engineLayout.buttonWidth>0 && engineLayout.buttonRight<=engineLayout.fieldRight+1 && engineLayout.choiceRight<engineLayout.buttonLeft && engineLayout.startBottom<=engineLayout.height,
+     `offline engine controls at ${w}×${h}: ${JSON.stringify(engineLayout)}`)
+   await run("$('documentEngineConfigured').click()")
    if(w===1280){
-    const flow=await run("(()=>{const reduced=matchMedia('(prefers-reduced-motion:reduce)').matches,a=document.getAnimations().find(a=>a.animationName.endsWith('sheen'));return {reduced,name:getComputedStyle($('dropzone'),'::before').animationName,state:a?.playState,duration:a?.effect.getTiming().duration}})()")
+    const flow=await run("(()=>{const reduced=matchMedia('(prefers-reduced-motion:reduce)').matches,a=document.getAnimations().find(a=>a.animationName?.endsWith('sheen'));return {reduced,name:getComputedStyle($('dropzone'),'::before').animationName,state:a?.playState,duration:a?.effect.getTiming().duration}})()")
     // Headless Windows runners may request reduced motion or pause rendering.
     assert.equal(flow.name,'none')
     assert.equal(await run("$('dropzone').querySelector('img').naturalWidth>0"),true)
@@ -160,6 +268,7 @@ server.listen(0,'127.0.0.1',async()=>{
   const model=await run("(()=>{const e=document.querySelector('.model-editor'),r=$('modelUse').getBoundingClientRect();return {scroll:e.scrollHeight-e.clientHeight,footer:r.bottom,height:innerHeight}})()")
   result.checks.push({model});assert(model.footer<=model.height,JSON.stringify(model));assert(model.scroll<3,JSON.stringify(model))
   assert.deepEqual(await run("({page:$('workbench').dataset.page,parent:$('modelPage').parentElement.id,current:$('openModel').getAttribute('aria-current')})"),{page:'models',parent:'workbench',current:'page'})
+  assert.equal(await run("$('modelPage').contains($('offlineLanguagePacks'))"),false)
   await run("window.modelFormBefore=$('modelProfileName').value;$('modelProfileName').value='Unsaved preview edits';$('openHistory').click()")
   assert.equal(await run('profileDirty()'),true)
   await run("$('openModel').click()")
@@ -470,6 +579,16 @@ server.listen(0,'127.0.0.1',async()=>{
   }
   await run("AppDialogs.ask=window.__originalNavigationAsk;delete window.__originalNavigationAsk")
   result.checks.push('return from cancelled results to home: same file starts fresh for check/translate/combined, even after explicit history resume; no recovery marker or history request')
+  const beforeOfflineCombined=taskStarts.length
+  await run("busy(false);state.files=['C:/qa/offline-combined.docx'];state.references=[];setMode('translate');$('documentEngineOffline').click();$('runCombined').click()")
+  assert.match(await run("$('combinedOutputHint').textContent"),/本机词库/)
+  await run("$('combinedOutputStart').click()")
+  for(let n=0;n<40&&taskStarts.length===beforeOfflineCombined;n++)await wait(25)
+  assert.equal(taskStarts.at(-1).kind,'translate_review')
+  assert.equal(taskStarts.at(-1).translation_engine,'offline')
+  assert.equal(taskStarts.at(-1).use_llm,false)
+  await run("busy(false);$('documentEngineConfigured').click()")
+  result.checks.push('desktop offline combined task submits a single translation and local review job')
   await run("busy(false);state.files=['C:/qa/notes-option.pptx'];state.references=[];state.pairs={};setMode('translate');renderFiles()")
   assert.equal(await run("$('speakerNotesOption').hidden"),false)
   assert.equal(await run("$('includePptNotes').checked"),false)
@@ -648,8 +767,9 @@ server.listen(0,'127.0.0.1',async()=>{
   await sr("selected='shared-comparison';lastDetail='';refresh()");await wait(100)
   assert.equal(await sr("$('jumpToReview').textContent"),'查看校对报告')
   sharedJobs[0].result.report.findings=[{file_index:0,editable:true,method:'llm',found_text:'Old',suggested:'New',reason:'Example'}]
-  await sr('refresh()');await wait(100)
-  assert((await sr("document.querySelector('.review-guide').textContent")).includes('有 1 项校对建议'))
+  const guideUpdates="document.querySelector('.review-guide')?.textContent.includes('有 1 项校对建议')"
+  for(let i=0;i<30 && !await sr(guideUpdates);i++){await sr('refresh()');await wait(75)}
+  assert(await sr(guideUpdates))
   for(const w of [480,900]){
    shared.setContentSize(w,850);await wait(100)
    const guide=await sr("(()=>{const b=$('jumpToReview'),r=b.getBoundingClientRect();return {left:r.left,right:r.right,width:innerWidth,overflow:b.scrollWidth-b.clientWidth}})()")
@@ -718,6 +838,7 @@ server.listen(0,'127.0.0.1',async()=>{
   const documentStateBeforeText=await run("JSON.stringify({files:state.files,references:state.references,pairs:state.pairs,report:state.report,selected:[...state.selected],edits:state.edits})")
   ipcMain.removeHandler('api');ipcMain.handle('api',(_event,{method,path:apiPath,body})=>{
     if(apiPath==='/api/text/languages')return {languages:textLanguages}
+    if(apiPath==='/api/offline/languages')return {languages:[{code:'zh-CN',name:'简体中文',default:true,ready:true}]}
     if(apiPath==='/api/jobs'&&method==='POST'){
       textRequests.push(body)
       return {id:'text-fixture',kind:'text',status:'running',done:0,total:1,message:'正在对照原文复核',percent:0}
@@ -731,6 +852,18 @@ server.listen(0,'127.0.0.1',async()=>{
   assert.equal(await run("document.querySelector('.text-translator').tagName"),'SECTION')
   assert.equal(await run("!!document.querySelector('main > .text-translator')"),true)
   assert.equal(await run("document.querySelector('.text-translator [data-humanize]')===null"),true)
+  assert.equal(await run("$('textWorkspace').querySelector('[data-language-packs]').hidden"),true)
+  await run("(()=>{const editor=$('textWorkspace'),packs=editor.querySelector('[data-language-packs]');editor.querySelector('[data-source]').value='保留当前文本';editor.querySelector('[name=textEngine][value=offline]').click();packs.focus();packs.click()})()")
+  assert.equal(await run("$('textOfflineNotice').hidden"),false)
+  assert.deepEqual(await run("[...$('textWorkspace').querySelector('[data-source-language]').options].filter(option=>!option.disabled).map(option=>option.value)"),
+    await run("[...$('textWorkspace').querySelector('[data-source-language]').options].filter(option=>Object.keys(StarDocumentLanguages.names).includes(option.value)).map(option=>option.value)"))
+  assert.deepEqual(await run("[...$('textWorkspace').querySelector('[data-target-language]').options].filter(option=>!option.disabled).map(option=>option.value).sort()"),['en-US','ja-JP','ko','zh-Hant-TW'])
+  assert.equal(await run("$('offlineLanguagePacks').matches(':modal')"),true)
+  for(let i=0;i<60 && !await run("Boolean($('offlineLanguageRows').children.length)");i++)await wait(100)
+  assert.match(await run("$('offlineLanguageRows').textContent"),/简体中文[\s\S]*已安装/)
+  await run("$('closeLanguagePacks').click()")
+  assert.equal(await run("document.activeElement.hasAttribute('data-language-packs') && $('textWorkspace').querySelector('[data-source]').value==='保留当前文本'"),true)
+  result.checks.push('text translation opens the same language pack dialog and preserves editor input')
   for(const [w,h] of [[942,560],[1280,820],[1600,998]]){
     await setViewport(w,h);await wait(100)
     const geometry=await run("(()=>{const d=document.querySelector('.text-translator'),r=d.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:innerWidth,height:innerHeight,overflow:d.scrollHeight-d.clientHeight,editors:[...d.querySelectorAll('textarea')].map(t=>({height:t.clientHeight,width:t.clientWidth})),actions:[...d.querySelectorAll('footer button')].filter(b=>b.getClientRects().length).map(b=>({top:b.getBoundingClientRect().top,bottom:b.getBoundingClientRect().bottom}))}})()")
@@ -738,6 +871,9 @@ server.listen(0,'127.0.0.1',async()=>{
     assert(geometry.editors.every(e=>e.height>=100&&e.width>200),JSON.stringify(geometry))
     assert(geometry.actions.every(e=>e.bottom<=geometry.bottom&&e.top>=geometry.top),JSON.stringify(geometry))
   }
+  await snap('text-offline-engine')
+  await run("$('textWorkspace').querySelector('[name=textEngine][value=configured]').click()")
+  assert.equal(await run("$('textOfflineNotice').hidden"),true)
   await run("(()=>{const d=document.querySelector('.text-translator');d.querySelector('[data-source-language]').value='en-US';d.querySelector('[data-target-language]').value='zh-CN';d.querySelector('[data-source]').value='The pixel pitch is 2.5 mm.';d.querySelector('[data-source]').dispatchEvent(new Event('input'));d.querySelector('[data-start]').click()})()")
   await wait(100)
   assert.equal(textRequests[0].source_language,'en-US');assert.equal(textRequests[0].target_language,'zh-CN');assert.equal(textRequests[0].kind,'text');assert.equal('humanize' in textRequests[0],false)
@@ -780,6 +916,10 @@ server.listen(0,'127.0.0.1',async()=>{
     assert(r.left>=0&&r.right<=r.width&&r.bottom<=r.height&&r.overflow<2,JSON.stringify(r))
   }
   await sr("$('sharedWork').click()")
+  await sr("$('sharedEngine').value='offline';$('sharedEngine').dispatchEvent(new Event('change'))")
+  assert.equal(await sr("$('sharedOfflineNotice').hidden"),false)
+  await sr("$('sharedEngine').value='configured';$('sharedEngine').dispatchEvent(new Event('change'))")
+  assert.equal(await sr("$('sharedOfflineNotice').hidden"),true)
   result.checks.push('shared free text editor at 480/900px: responsive stacked/pair layout with visible controls')
   desktop.webContents.debugger.attach('1.3')
   await desktop.webContents.debugger.sendCommand('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]})
@@ -791,13 +931,13 @@ server.listen(0,'127.0.0.1',async()=>{
     const originalLanguage=lexiconEditor.state.language
     const names={'en-US':'英语','zh-Hant-TW':'繁体中文','ja-JP':'日语',ko:'韩语'}
     const scenarios=[]
-    let authorized=false, pending=false, posted, allLanguages=false
+    let authorized=false, pending=false, posted, allLanguages=false, conflicts=[]
     callApi=async (_method,path,body) => {
       if(path==='/api/team/settings?language=all') return {has_token:authorized}
       if(path==='/api/team/preview') {
         allLanguages=body.all_languages===true && !body.language
         const changes=Object.values(names).map(language_name=>({zh:'测试术语',language_name,kind:'changed'}))
-        return {id:'qa-all',action:body.action,changes:pending?changes:[],conflicts:[],pending_upload:pending}
+        return {id:'qa-all',action:body.action,changes:pending?changes:[],conflicts,pending_upload:pending}
       }
       if(path==='/api/team/history?language=all') return {records:[{message:'统一维护四语种',author:'QA',date:'2026-11-23T00:00:00Z'}]}
       if(path==='/api/team/apply') {posted=body;return {committed:true,count:1}}
@@ -828,14 +968,38 @@ server.listen(0,'127.0.0.1',async()=>{
         await $('closeTeamSync').onclick()
         scenarios.push(idle && pull && clean && modified && committed && $('teamMessageLabel').hidden)
       }
+      conflicts=[
+        {id:'en-US-0',zh:'示例词',language_name:names['en-US'],field:'note',local:'本机备注',remote:'团队备注'},
+        {id:'ko-0',zh:'示例词',language_name:names.ko,field:'translation',local:'표준',remote:'기준'}
+      ]
+      posted=null; pending=true
+      await $('openTeamSync').onclick()
+      await $('teamPush').onclick()
+      const container=$('teamConflicts')
+      const chosen=()=>Object.fromEntries([...container.querySelectorAll('input:checked')].map(input=>[input.dataset.conflict,input.value]))
+      const initial=!$('teamConflictActions').hidden && $('teamApply').disabled &&
+        container.querySelectorAll('input[type=radio]').length===4 && !container.querySelector('select')
+      $('teamKeepAllLocal').click()
+      const allLocal=Object.values(chosen()).join(',')==='local,local' && !$('teamApply').disabled
+      $('teamUseAllRemote').click()
+      const allRemote=Object.values(chosen()).join(',')==='remote,remote'
+      container.querySelector('input[value=local]').click()
+      const mixed=chosen()['en-US-0']==='local' && chosen()['ko-0']==='remote' && posted===null
+      $('teamMessage').value='解决两处冲突'
+      await $('teamApply').onclick()
+      const submitted=posted?.choices['en-US-0']==='local' && posted?.choices['ko-0']==='remote' &&
+        posted.message==='解决两处冲突' && $('teamConflictActions').hidden
+      await $('closeTeamSync').onclick()
+      scenarios.push(initial && allLocal && allRemote && mixed && submitted)
       return scenarios
     } finally {
       callApi=originalApi;lexiconEditor.prepareTeamSync=originalPrepare;lexiconEditor.reload=originalReload
       lexiconEditor.state.language=originalLanguage
     }
   })()`)
-  assert.deepEqual(teamScenarios,[true,true,true,true,true])
+  assert.deepEqual(teamScenarios,[true,true,true,true,true,true])
   result.checks.push('Team sync always batches all four editors, with one maintenance comment and a shared history')
+  result.checks.push('Team conflicts use native radio choices, support both bulk selections, and submit per-item overrides')
   {
    await setViewport(1280,820)
    const inventory=await run("[...document.querySelectorAll('body>.modal,body>dialog')].map(e=>e.id)")

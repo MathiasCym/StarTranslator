@@ -1,7 +1,8 @@
 """Apply image-model readability proposals only after local collision/fit checks."""
 import math
 from .pptx_geometry import walk_shapes,bounds,IDENTITY,has_text_frame
-from .pptx_layout import Metrics,_defaults,_node,_paragraph_data,_placeholder_chain,_write_typography,estimate,EMU_PT
+from .pptx_layout import (Metrics,_defaults,_node,_paragraph_data,_placeholder_chain,_write_typography,
+                          adjustable_paragraph,estimate,through_last_text,EMU_PT)
 
 A='http://schemas.openxmlformats.org/drawingml/2006/main'
 
@@ -35,10 +36,11 @@ def _ink(shape,transform,slide,document,metrics,data=None,width=None,height=None
     w,h=width if width is not None else w,height if height is not None else h
     left,right,top,bottom=[v/EMU_PT for v in (frame.margin_left,frame.margin_right,frame.margin_top,frame.margin_bottom)]
     inner=max(.1,w-left-right)
-    measured,widest,_=estimate(data or _paragraph_data(frame,shape,slide,document),inner*.975,metrics,
+    data=data or _paragraph_data(frame,shape,slide,document)
+    anchor=_vertical_anchor(frame,shape,slide)
+    measured,widest,_=estimate(through_last_text(data) if anchor=='t' else data,inner*.975,metrics,
         wrap=frame.word_wrap is not False if wrap is None else wrap)
     y+=top
-    anchor=_vertical_anchor(frame,shape,slide)
     if anchor in {'ctr','b'}:y+=max(0,h-top-bottom-measured)*(.5 if anchor=='ctr' else 1)
     x+=left
     alignments=_horizontal_alignments(frame,shape,slide,document)
@@ -47,7 +49,7 @@ def _ink(shape,transform,slide,document,metrics,data=None,width=None,height=None
     return (x,y,widest,measured)
 
 
-def apply_actions(document,issues,changed,native_pages,feedback=None):
+def apply_actions(document,issues,changed,native_pages,feedback=None,source_layout=None):
     """The model chooses the size and expansion; this code never invents either."""
     fixes=[];modified={}
     with Metrics() as metrics:
@@ -78,27 +80,41 @@ def apply_actions(document,issues,changed,native_pages,feedback=None):
             props=frame._txBody.bodyPr
             if props.get('vert','horz')!='horz' or int(props.get('numCol','1'))!=1:continue
             data=_paragraph_data(shape.text_frame,shape,slide,document)
-            current=max((st[1] for _,pieces,*_ in data for r,st in pieces if r.text.strip()),default=0)
+            current=max((st[1] for _,pieces,*_ in data if adjustable_paragraph(pieces)
+                         for r,st in pieces if r.text.strip()),default=0)
             target=item['font_size']
             if not current or not min(current,12)<=target<=96:continue
             factor=target/current
-            candidate=[(p,[(r,(st[0],st[1]*factor,*st[2:])) for r,st in pieces],l,rr,i,sp,b)
-                for p,pieces,l,rr,i,sp,b in data]
+            source_data=(source_layout or {}).get(key,{}).get('data',[])
+            restore_spacing=item.get('restore_source_spacing') is True and len(source_data)==len(data)
+            candidate=[]
+            for index,(p,pieces,l,rr,i,sp,b) in enumerate(data):
+                if adjustable_paragraph(pieces):
+                    pieces=[(r,(st[0],st[1]*factor,*st[2:])) for r,st in pieces]
+                elif restore_spacing and not p.text.strip():
+                    original_pieces=source_data[index][1]
+                    if len(original_pieces)==len(pieces):
+                        pieces=[(r,(st[0],old[1],*st[2:])) for (r,st),(_,old) in zip(pieces,original_pieces)]
+                candidate.append((p,pieces,l,rr,i,source_data[index][5] if restore_spacing else sp,b))
             wrap=item.get('wrap',frame.word_wrap is not False)
             if type(wrap) is not bool:continue
             if (abs(target-current)<=.25 and width<=w+.25 and height<=h+.25
-                    and wrap==(frame.word_wrap is not False)):continue
+                    and wrap==(frame.word_wrap is not False) and not (restore_spacing and candidate!=data)):continue
             inner_w=(width-(frame.margin_left+frame.margin_right)/EMU_PT)*.975
             inner_h=(height-(frame.margin_top+frame.margin_bottom)/EMU_PT)*.97
             if inner_w<=0 or inner_h<=0:continue
-            measured,widest,clipped=estimate(candidate,inner_w,metrics,wrap=wrap)
+            fitted=through_last_text(candidate) if _vertical_anchor(frame,shape,slide)=='t' else candidate
+            measured,widest,clipped=estimate(fitted,inner_w,metrics,wrap=wrap)
             if clipped or measured>inner_h:
-                if feedback is not None:feedback.append({'slide':number,'shape_id':shape.shape_id,'proposed_font_size':target,
-                    'proposed_width':width,'proposed_height':height,'reason':'该字号在提议的文字框中放不下，请重新选择尺寸；不要进一步缩小当前文字。',
-                    'measured_min_height':round(measured/.97+(frame.margin_top+frame.margin_bottom)/EMU_PT+1,2),
-                    'wrapping_enabled':wrap,'measured_min_width_without_wrapping':round(widest/.975+(frame.margin_left+frame.margin_right)/EMU_PT+1,2),
-                    'fixed_width':width_locked,'fixed_height':height_locked,
-                    'hint':'保持文本框左上角与对齐位置；需要多行时明确指定 wrap:true 并留出足够高度。'})
+                if feedback is not None:
+                    unwrapped=max((estimate([row],float('inf'),metrics,wrap=False)[1]+row[2]+row[3]
+                                   for row in fitted),default=widest)
+                    feedback.append({'slide':number,'shape_id':shape.shape_id,'proposed_font_size':target,
+                        'proposed_width':width,'proposed_height':height,'reason':'该字号在提议的文字框中放不下，请重新选择尺寸；可优先加宽以减少换行。',
+                        'measured_min_height':round(measured/.97+(frame.margin_top+frame.margin_bottom)/EMU_PT+1,2),
+                        'wrapping_enabled':wrap,'measured_min_width_without_wrapping':round(unwrapped/.975+(frame.margin_left+frame.margin_right)/EMU_PT+1,2),
+                        'fixed_width':width_locked,'fixed_height':height_locked,
+                        'hint':'保持文本框左上角与对齐位置；参考原稿每段坐标和页面可用区。'})
                 continue
             before=(x,y,w,h);blocked=False
             old_ink=_ink(shape,transform,slide,document,metrics)
@@ -136,7 +152,15 @@ def apply_actions(document,issues,changed,native_pages,feedback=None):
             document._star_visual_geometry=approved
             shape.width,shape.height=after_extent
             frame.word_wrap=wrap
-            _write_typography(candidate,1,False,False,0,True)
+            if restore_spacing:
+                # Absence in the original means inherit rather than keep a
+                # direct spacing override written during the draft fit.
+                for paragraph,_,*_,spacing,_ in candidate:
+                    ppr=_node(paragraph._p,'pPr')
+                    for name in ('lnSpc','spcBef','spcAft'):
+                        node=_node(ppr,name) if ppr is not None else None
+                        if name not in spacing and node is not None:ppr.remove(node)
+            _write_typography(candidate,1,False,restore_spacing,0,True)
             from pptx.enum.text import MSO_AUTO_SIZE
             frame.auto_size=MSO_AUTO_SIZE.NONE
             modified[(number,key)]=new_ink

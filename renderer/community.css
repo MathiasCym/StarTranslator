@@ -13,10 +13,19 @@
 .community-authorization summary { cursor:pointer; color:#b9d4e5; }
 .community-changes { display:flex; gap:8px; flex-wrap:wrap; max-height:120px; overflow:auto; margin-bottom:12px; }
 .community-changes span { border-radius:8px; background:#17456170; padding:4px 8px; font-size:14px; }
-.community-conflict { border:1px solid #72c8e055; border-radius:10px; background:#0a1d2b90; padding:14px; margin-bottom:12px; }
-.community-conflict-values { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; margin:12px 0; }
+.community-conflict-actions { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin:0 0 14px; }
+.community-conflict-actions[hidden] { display:none; }
+.community-conflict { min-inline-size:0; border:1px solid #72c8e055; border-radius:10px; background:#0a1d2b90; padding:12px; margin:0 0 12px; }
+.community-conflict legend { max-width:100%; overflow-wrap:anywhere; padding-inline:4px; font-weight:650; }
+.community-conflict-values { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; }
+.community-conflict-side { min-width:0; display:flex; flex-direction:column; gap:8px; }
+.community-conflict-side p { flex:1; }
 .community-conflict-values p { white-space:pre-wrap; overflow-wrap:anywhere; max-height:170px; overflow:auto; padding:10px; background:#06142188; border-radius:8px; }
-.community-conflict select { max-width:260px; }
+.community-conflict-choice { display:flex; align-items:center; gap:9px; min-height:40px; padding:6px 10px; border:1px solid var(--line); border-radius:8px; color:var(--fg); cursor:pointer; }
+.community-conflict-choice input[type=radio] { width:16px; height:16px; min-height:0; margin:0; flex:none; accent-color:var(--accent2); }
+.community-conflict-choice:has(:checked) { border-color:var(--accent2); background:var(--tint); font-weight:650; }
+.community-conflict-choice:has(:focus-visible) { outline:2px solid var(--accent2); outline-offset:2px; }
+.community-conflict-choice:has(:disabled) { opacity:.65; cursor:default; }
 .community-history { max-height:180px; overflow:auto; }
 .community-history article { padding:10px 0; border-bottom:1px solid #7bc9f033; }
 .community-history p { overflow-wrap:anywhere; }

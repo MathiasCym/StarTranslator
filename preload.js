@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('api', {
   api: (method, path, body) => ipcRenderer.invoke('api', { method, path, body }),
   openSharedService: address => ipcRenderer.invoke('open-shared-service', address),
   pickFiles: () => ipcRenderer.invoke('pick-files'),
+  pickOfflinePack: () => ipcRenderer.invoke('pick-offline-pack'),
   pickReferences: () => ipcRenderer.invoke('pick-references'),
   pickSharedLexicon: (create = false) => ipcRenderer.invoke('pick-shared-lexicon', create),
   pickGlossary: () => ipcRenderer.invoke('pick-glossary'),

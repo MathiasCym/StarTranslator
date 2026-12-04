@@ -38,6 +38,45 @@ class TeamSyncTests(unittest.TestCase):
         with self.assertRaises(ValueError):sync.apply({'id':p['id']})
         self.assertEqual(before,self.path.read_bytes());sync.apply({'id':p['id'],'choices':{'0':'remote'}})
         self.assertEqual(next(e for e in store.read()['entries'] if e['zh']=='色深')['en'],'team depth')
+    def test_first_sync_uses_shipped_team_values_for_independent_edits(self):
+        (sync.folder()/'base.json').unlink()
+        local=copy.deepcopy(self.base)
+        local[0]['note']='本机新备注'
+        local.append(term('本机保留词','retained term'))
+        store.atomic_json(self.path,local)
+        self.remote.entries[1]['note']='团队新备注'
+        shipped=sync.groups(self.base+[local[-1]])
+        with patch('backend.glossary.bundled.catalog',return_value=shipped):
+            plan=self.preview('push')
+        self.assertEqual(plan['conflicts'],[])
+        sync.apply({'id':plan['id'],'message':'维护备注'})
+        result={entry['zh']:entry for entry in self.remote.entries}
+        self.assertEqual(result['色深']['note'],'本机新备注')
+        self.assertEqual(result['点间距']['note'],'团队新备注')
+        self.assertIn('本机保留词',result)
+    def test_first_sync_preserves_conflicts_when_both_sides_changed_a_field(self):
+        (sync.folder()/'base.json').unlink()
+        local=copy.deepcopy(self.base)
+        local[0]['note']='本机备注'
+        store.atomic_json(self.path,local)
+        self.remote.entries[0]['note']='团队备注'
+        with patch('backend.glossary.bundled.catalog',return_value=sync.groups(self.base)):
+            plan=self.preview('push')
+        self.assertEqual([(item['field'],item['local'],item['remote']) for item in plan['conflicts']],
+                         [('note','本机备注','团队备注')])
+    def test_shipped_baseline_does_not_infer_deletions_or_anchor_external_libraries(self):
+        shared=term('色深','color depth')
+        local={'path':str(self.path),'entries':[shared]}
+        remote={'entries':[shared,term('色深','bit depth')]}
+        shipped=sync.groups(remote['entries'])
+        with patch('backend.glossary.bundled.catalog',return_value=shipped):
+            self.assertEqual(sync.bundled_english_ancestors(local,remote),[])
+            external={**local,'path':str(self.root/'other.json')}
+            self.assertEqual(sync.bundled_english_ancestors(external,{'entries':[shared]}),[])
+    def test_saved_baseline_accepts_equivalent_path_spelling(self):
+        alias=str(self.root)+os.sep+'.'+os.sep+self.path.name
+        store.atomic_json(sync.folder()/'base.json',{'path':alias,'entries':self.base,'sha':'a'*40})
+        self.assertEqual(sync.base_for(sync.DEFAULT,{'path':str(self.path)})['entries'],self.base)
     def test_alias_changes_merge_deletions_and_additions(self):
         local=copy.deepcopy(self.base);local[1]['variants']=['local alias'];store.atomic_json(self.path,local)
         self.remote.entries[1]['variants'].append('remote alias');p=self.preview();self.assertFalse(p['conflicts']);sync.apply({'id':p['id']})

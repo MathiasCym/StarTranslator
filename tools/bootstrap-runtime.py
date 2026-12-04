@@ -38,6 +38,7 @@ def bootstrap():
         (runtime/'python311._pth').write_text('python311.zip\n.\nLib\\site-packages\nimport site\n',encoding='utf-8')
     packages=runtime/'Lib/site-packages';packages.mkdir(parents=True,exist_ok=True)
     subprocess.run([sys.executable,'-m','pip','install','--disable-pip-version-check','--only-binary=:all:','--target',str(packages),'-r',str(ROOT/'requirements-runtime.txt')],check=True)
+    subprocess.run([str(runtime/'python.exe'),'-B',str(ROOT/'tools/bootstrap-offline-packs.py')],check=True)
     source=next(item for item in json.loads((ROOT/'backend/skills/sources.json').read_text(encoding='utf-8')) if item['name']=='officecli')['binary']
     download(source['browser_download_url'],ROOT/'vendor/officecli/officecli.exe',source['digest'].removeprefix('sha256:'))
     if hashlib.sha256((ROOT/'tools/bin/rcedit-x64.exe').read_bytes()).hexdigest()!=RCEDIT_SHA:raise ValueError('Build tool checksum differs')

@@ -80,6 +80,33 @@ class DocumentLanguageTests(unittest.TestCase):
   for value in (None,{},'x','en-US>en-US','en-US>fr-FR'):
    with self.assertRaises(ValueError):languages.pair(value)
 
+ def test_pptx_fixed_parameter_labels_keep_entire_original_text_format(self):
+  from lxml import etree
+  from pptx import Presentation
+  from pptx.util import Inches,Pt
+  from backend.translation import translate_file
+  path=self.source('.pptx',SAMPLES['zh-CN'])
+  deck=Presentation(path);slide=deck.slides[0]
+  specs=[('B','it'),('HZ',),('30000+Hz',),('10bit / 12bit',)]
+  for pieces in specs:
+   box=slide.shapes.add_textbox(Inches(2),Inches(2),Inches(4),Inches(2))
+   for index,piece in enumerate(pieces):
+    run=box.text_frame.paragraphs[0].add_run()
+    run.text=piece;run.font.size=Pt(166 if len(piece)<4 else 18);run.font.bold=index==0
+  originals=[etree.tostring(box._element,method='c14n') for box in list(slide.shapes)[-4:]]
+  deck.save(path)
+  class EnglishModel(Model):
+   def chat_json(self,prompt,**options):
+    return {'translation':self.target}
+  for language in ('en-US','zh-Hant-TW','ja-JP','ko'):
+   with self.subTest(language=language):
+    fixture=EnglishModel if language=='en-US' else Model
+    result=translate_file(path,Glossary([]),None,output_dir=self.root,
+        direction=languages.direction('zh-CN',language),client=fixture(SAMPLES[language]),workers=1,defer_visual=True)
+    self.assertEqual(result['untranslated'],0)
+    boxes=list(Presentation(result['path']).slides[0].shapes)[-4:]
+    self.assertEqual([etree.tostring(box._element,method='c14n') for box in boxes],originals)
+
  def test_extended_eighteen_pairs_six_formats_combined_review_final_save(self):
   for src,source in SAMPLES.items():
    for dst,target in SAMPLES.items():

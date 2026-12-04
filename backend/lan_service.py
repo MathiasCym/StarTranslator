@@ -261,7 +261,7 @@ def create_app(testing=False):
         if data.get('retry_of') and data['retry_of'] not in session.get('text_jobs', []):
             raise ValueError('任务不存在。')
         # No remote model configuration or local paths accepted.
-        job = workflow.start({key: data[key] for key in ('text', 'direction', 'retry_of','source_language','target_language') if key in data} | {'kind': 'text'})
+        job = workflow.start({key: data[key] for key in ('text', 'direction', 'retry_of','source_language','target_language','translation_engine') if key in data} | {'kind': 'text'})
         with SERVICE_LOCK:
             session.setdefault('text_jobs', []).append(job['id'])
             session['text_jobs'] = session['text_jobs'][-task_queue.MAX_RETAINED:]
@@ -333,6 +333,7 @@ def create_app(testing=False):
                 references = [save_upload(f,folder/'reference') for f in refs]
                 job = workflow.start({'kind':data['kind'], 'paths':paths, 'references':references,
                     'include_ppt_notes':data.get('include_ppt_notes',False),
+                    'translation_engine':data.get('translation_engine','configured'),
                     'output_dir':str(folder/'output'), 'use_llm':data.get('use_llm',True) is True,
                     'workers':data.get('workers',3),'translation_mode':data.get('translation_mode','faithful'),'direction':data.get('direction','zh-en'),
                     'combined_output':data.get('combined_output','both')})

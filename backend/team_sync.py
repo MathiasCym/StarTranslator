@@ -255,6 +255,28 @@ def merge(base,local,remote,group=groups):
 def flatten(merged): return [e for key in sorted(merged) for e in merged[key]]
 
 
+def bundled_english_ancestors(local,remote):
+    from .glossary import bundled
+    if not bundled.local(local['path']):
+        return []
+    ours,theirs=groups(local['entries']),groups(remote['entries'])
+    try:
+        shipped=bundled.catalog()
+    except FileNotFoundError:
+        return []
+    # Only terms present on both sides can be anchored to the shipped snapshot.
+    # For terms with multiple meanings, require every sense to match.
+    entries=[]
+    for records in shipped.values():
+        terms=groups(records)
+        for key in terms.keys() & ours.keys() & theirs.keys():
+            versions=(terms[key],ours[key],theirs[key])
+            standards=[{entry['en'] for entry in version} for version in versions]
+            if all(len(version)==1 for version in versions) or standards[0]==standards[1]==standards[2]:
+                entries.extend(terms[key])
+    return entries
+
+
 def merged_item(action,language,local,base,remote,include_incoming=False):
     group=groups if language==DEFAULT else team_language.groups
     if language!=DEFAULT and base.get('sha') and remote['missing']:
@@ -262,6 +284,8 @@ def merged_item(action,language,local,base,remote,include_incoming=False):
     before=base.get('entries',[])
     if language!=DEFAULT:
         before=team_language.common_ancestors(before,local,remote['entries'])
+    elif not base:
+        before=bundled_english_ancestors(local,remote)
     merged,conflicts=merge(before,local['entries'],remote['entries'],group)
     remote_groups=group(remote['entries'])
     local_groups=group(local['entries'])
@@ -301,7 +325,13 @@ def preview(data):
 
 def base_for(language,local):
     base=read_json(base_file(language),{})
-    return base if base.get('path')==local['path'] else {}
+    previous=base.get('path')
+    if not isinstance(previous,str) or not previous:
+        return {}
+    try:
+        return base if Path(previous).resolve()==Path(local['path']).resolve() else {}
+    except (OSError,RuntimeError):
+        return {}
 
 
 def snapshots():
@@ -492,8 +522,8 @@ def apply(data):
         current=checked_local()
         entries=resolve_entries(plan,data.get('choices') or {})
         client=GitHub(language=language)
-        base=read_json(base_file(language),{})
-        latest=read_remote(plan['action'],base if base.get('path')==current['path'] else {},client,
+        base=base_for(language,current)
+        latest=read_remote(plan['action'],base,client,
                            plan['remote'].get('source'),language)
         if latest['sha']!=plan['remote']['sha']:
             raise RemoteChanged('团队词库已被其他人更新，请重新获取差异；本机内容尚未更改。')

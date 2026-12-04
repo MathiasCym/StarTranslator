@@ -24,16 +24,29 @@ window.StarDocumentLanguages = (() => {
     select.value = check ? direction(dst === 'zh-CN' ? 'en-US' : 'zh-CN',dst) : direction(src,dst)
     return select.value
   }
-  function configurePair(sourceSelect,targetSelect,value) {
-    const [src,dst]=pair(value)
+  function targetAvailable(source, target, offline) {
+    if (source === target) return false
+    if (!offline) return true
+    return Boolean(names[source] && names[target] && (
+      source === 'en-US' || target === 'en-US' || source === 'zh-CN' || target === 'zh-CN'
+    ))
+  }
+  function preferredTarget(source, target, offline) {
+    return targetAvailable(source,target,offline) ? target : source === 'en-US' ? 'zh-CN' : 'en-US'
+  }
+  function configurePair(sourceSelect,targetSelect,value,offline=false) {
+    const [src,saved]=pair(value)
+    const dst=preferredTarget(src,saved,offline)
     for (const [select,current,isTarget] of [[sourceSelect,src,false],[targetSelect,dst,true]]) {
       select.replaceChildren()
       for (const code of Object.keys(names)) {
+        if (offline && isTarget && !targetAvailable(src,code,true)) continue
         const option=document.createElement('option');option.value=code;option.textContent=names[code]
         option.disabled=isTarget && code===src;select.append(option)
       }
       select.value=current
     }
+    return direction(src,dst)
   }
-  return { names, pair, direction, configure, configurePair }
+  return { names, pair, direction, configure, configurePair, targetAvailable, preferredTarget }
 })()

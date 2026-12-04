@@ -3,11 +3,12 @@ from copy import copy
 from .glossary.loader import Glossary
 from contextlib import contextmanager
 from contextvars import ContextVar
+from .translation_policy import PRODUCT_REFERENCE_INSTRUCTION
 
 _mode=ContextVar('star_combined_document_policy',default=None)
 REVIEW_SCOPE=('只检查适用的术语规范和格式，例如表格、标题、连接标点与明显破损的格式。'
     '普通正文的译义、数字、日期、单位、语法和表达不另做审校。只改命中的术语或格式，保留其他文字。'
-    '保持链接目标、地址、代码和行内标记完整。')
+    '保持链接目标、地址、代码和行内标记完整。'+PRODUCT_REFERENCE_INSTRUCTION)
 
 
 def natural_writing(source):

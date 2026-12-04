@@ -342,7 +342,7 @@ def _variant(data, compact=False, font=None):
     result=[]
     for paragraph,pieces,left,right,indent,spacing,bullet in data:
         spacing=dict(spacing)
-        if compact:
+        if compact and adjustable_paragraph(pieces):
             kind,value=spacing.get('lnSpc',('spcPct',100000))
             # Keep a full glyph-height baseline; remove excess leading only.
             spacing['lnSpc']=('spcPct',100000) if kind=='spcPts' else ('spcPct',min(value,100000))
@@ -353,6 +353,19 @@ def _variant(data, compact=False, font=None):
             pieces=[(run,(font,*style[1:])) for run,style in pieces]
         result.append((paragraph,pieces,left,right,indent,spacing,bullet))
     return result
+
+
+def adjustable_paragraph(pieces):
+    from ..parameter_notation import is_pptx_field
+    text=''.join(run.text for run,_ in pieces).strip()
+    return bool(text) and not is_pptx_field(text)
+
+
+def through_last_text(data):
+    """Retain leading and interleaved spacers; trailing blanks have no ink."""
+    last=next((i for i in range(len(data)-1,-1,-1)
+               if any(run.text.strip() for run,_ in data[i][1])), -1)
+    return data[:last+1]
 
 
 def _write_typography(data,scale,font_changed,spacing_changed,padding,baked_scale):
@@ -389,7 +402,8 @@ def _write_typography(data,scale,font_changed,spacing_changed,padding,baked_scal
                 paragraph.line_spacing=Pt(value/100*scale) if kind=='spcPts' else value/100000
             if spacing_changed:
                 for name,attr in [('spcBef','space_before'),('spcAft','space_after')]:
-                    kind,value=spacing.get(name,('spcPts',0))
+                    if name not in spacing:continue
+                    kind,value=spacing[name]
                     if kind=='spcPts': setattr(paragraph,attr,Pt(value/100))
                     else:
                         ppr=paragraph._p.get_or_add_pPr(); old=_node(ppr,name)
@@ -422,7 +436,8 @@ def _step(size,original,visual=False):
 
 
 def _sized(data,page,targets):
-    return [(p,[(r,(st[0],targets[_cohort(page,st)],*st[2:])) for r,st in pieces],l,rr,i,sp,b)
+    return [(p,[(r,(st[0],targets[_cohort(page,st)],*st[2:])) for r,st in pieces]
+               if adjustable_paragraph(pieces) else pieces,l,rr,i,sp,b)
             for p,pieces,l,rr,i,sp,b in data]
 
 
@@ -431,6 +446,7 @@ def _reconcile_sizes(plans,targets):
     groups={}
     for _,_,_,data,scope,*_ in plans:
         for _,pieces,*_ in data:
+            if not adjustable_paragraph(pieces):continue
             for run,style in pieces:
                 if not run.text.strip():continue
                 key=_cohort(scope,style)
@@ -450,6 +466,7 @@ def _preserve_emphasis(plans,targets):
     pairs=set()
     for _,_,_,data,page,*_ in plans:
         for _,pieces,*_ in data:
+            if not adjustable_paragraph(pieces):continue
             styles={_cohort(page,st) for r,st in pieces if r.text.strip()}
             pairs.update((big,small) for big in styles for small in styles if big[2]>small[2]+.5)
     for _ in range(20):
@@ -494,7 +511,7 @@ def fit_document(document, changed, snapshots=None, constraints=None):
                 scope=(page,key)
                 data=_paragraph_data(frame,shape,slide,document)
                 touched=any(c.startswith(key.rstrip('/')+'/') for c in requested) and (not constraints or key in constraints)
-                if not any(run.text.strip() for _,pieces,*_ in data for run,_ in pieces):continue
+                if not any(adjustable_paragraph(pieces) for _,pieces,*_ in data):continue
                 restored=[]
                 for p,pieces,l,r,i,sp,b in data:
                     values=[]
@@ -533,6 +550,7 @@ def fit_document(document, changed, snapshots=None, constraints=None):
                 width=(w-margins[0]-margins[1])/EMU_PT*.975
                 height=(h-margins[2]-margins[3])/EMU_PT*.97
                 wrap=frame.word_wrap is not False
+                top_anchor=props.get('anchor','t')=='t'
                 natural=False
                 if (width<=0 or height<=0) and original and original['auto_size']==MSO_AUTO_SIZE.SHAPE_TO_FIT_TEXT:
                     natural=True
@@ -563,14 +581,18 @@ def fit_document(document, changed, snapshots=None, constraints=None):
                     budget=budgets[index] if budgets else height
                     chosen=unit; compact=False
                     if touched:
-                        if estimate(chosen,width,metrics,wrap=wrap)[0]>budget:
+                        if estimate(through_last_text(chosen) if top_anchor else chosen,width,metrics,wrap=wrap)[0]>budget:
                             chosen=_variant(unit,compact=True);compact=True
-                        cohorts={_cohort(scope,st) for _,pieces,*_ in chosen for _,st in pieces}
+                        cohorts={_cohort(scope,st) for _,pieces,*_ in chosen if adjustable_paragraph(pieces) for _,st in pieces}
                         local={c:targets[c] for c in cohorts}
                         if constraints and key in constraints:
                             for c in cohorts: local[c]=min(local[c],_step(rendered_sizes.get(c,local[c]),c[2],visual=True))
                         def fits():
-                            measured=_sized(chosen,scope,local)
+                            if top_anchor:
+                                height_data=through_last_text(chosen)
+                            else:
+                                height_data=chosen
+                            measured=_sized(height_data,scope,local)
                             mh,_,clip=estimate(measured,width,metrics,wrap=wrap)
                             return mh<=budget and not clip
                         while not fits():
@@ -595,8 +617,9 @@ def fit_document(document, changed, snapshots=None, constraints=None):
                 any_change=False
                 for index,(unit,budget,compact) in enumerate(units):
                     chosen=_sized(unit,page,targets)
-                    measured,_,clip=estimate(chosen,width,metrics,wrap=wrap)
-                    reduced=any(targets[_cohort(page,st)]<st[1]-.005 for _,pieces,*_ in unit for _,st in pieces)
+                    measured,_,clip=estimate(through_last_text(chosen) if frame._txBody.bodyPr.get('anchor','t')=='t' else chosen,
+                                            width,metrics,wrap=wrap)
+                    reduced=any(targets[_cohort(page,st)]<st[1]-.005 for _,pieces,*_ in unit if adjustable_paragraph(pieces) for _,st in pieces)
                     ok=measured<=budget+.2 and not clip
                     padding=max(0,budget-measured-.1) if touched and budgets and index<len(units)-1 and ok else 0
                     if touched or reduced:

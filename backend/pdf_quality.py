@@ -75,7 +75,7 @@ def _page_answer(answer, suspects):
     return chinese+other, layout
 
 
-def audit(path, expected, *, source=None, client=None, cancel=None, progress=lambda *a:None):
+def audit(path, expected, *, source=None, client=None, cancel=None, progress=lambda *a:None, visual=True):
     """Check actual bytes before publication; unresolved checks never erase output."""
     from .translation import check_cancel, Cancelled
     from .translation_audit import saved_residuals
@@ -92,11 +92,11 @@ def audit(path, expected, *, source=None, client=None, cancel=None, progress=lam
     if set(actual['targets'])-set(actual['bookmarks']):issues.append(_issue('structure','保存后存在失效的页间跳转。'))
     for item in saved_residuals(path):
         issues.append(_issue('chinese','保存后仍有可编辑中文。',item.get('slide'),item['text']))
-    if not callable(getattr(client,'chat_images_json',None)):
+    if visual and not callable(getattr(client,'chat_images_json',None)):
         issues.append(_issue('unverified','当前模型不支持实际页面看图检查；文件已保留，未将该检查计为通过。'))
-    elif os.name!='nt':
+    elif visual and os.name!='nt':
         issues.append(_issue('unverified','本机不支持 Word/WPS 实际页面渲染；文件已保留。'))
-    else:
+    elif visual:
         from .checkpoints import open_checkpoint, digest
         from .glossary.loader import Glossary
         checkpoint=open_checkpoint('pdf-output',{'source':str(Path(source or path).resolve()),'version':VERSION},Glossary([]),None,client)

@@ -69,6 +69,27 @@ def publish_translation_copy(output, directory, cancel, *, incomplete=False):
     return str(destination)
 
 
+def publish_usable_translation(result, cancel):
+    direction = result.get('direction', 'zh-en')
+    source = result['source']
+    try:
+        verify_translation_delivery(result['path'], direction, untranslated=result.get('untranslated', 0),
+                                    audit=result.get('output_audit'), source=source)
+    except IncompleteTranslation:
+        if not (result.get('translated') or result.get('partially_translated')):
+            raise
+        verify_translation_delivery(result['path'], direction, source=source, allow_incomplete=True)
+        result.update(draft=True, draft_pending=True, translation_complete=False, status='needs_review')
+    result.update(path=publish_translation_copy(result, result['target_dir'], cancel,
+                  incomplete=result.get('draft_pending', False)), staged=False)
+    if result.get('comparison_id'):
+        from . import comparison
+        try:
+            comparison.update(result['comparison_id'], result['path'])
+        except Exception:
+            result['comparison_id'] = None
+
+
 def can_resume_processing(job, outcome):
     """Manual decisions and layout advice are not interrupted model work."""
     result = job.get('result') or {}
@@ -111,7 +132,17 @@ def start(data):
         validate_document_input(path)
     data = dict(data)
     if data['kind'] != 'check' or data.get('use_llm', True):
-        data['_client'] = LLMClient()  # freeze this task's connection before enqueueing
+        engine = data.get('translation_engine', 'configured')
+        if engine == 'offline':
+            if data['kind'] == 'check':
+                raise ValueError('独立校对请使用「深度审校」选项。')
+            from .offline_translation import ready
+            ready(*document_languages.pair(data['direction']))
+            data['use_llm'] = False
+        elif engine == 'configured':
+            data['_client'] = LLMClient()  # freeze this task's connection before enqueueing
+        else:
+            raise ValueError('请选择有效的翻译引擎。')
     with LOCK:
         if task_queue.MAINTENANCE:
             raise ValueError('正在校验安装文件，请稍后开始任务。')
@@ -186,7 +217,8 @@ def run(job,data):
     data=dict(data)
     data['_automatic_combined']=data.get('kind')=='translate_review'
     job['automatic_combined']=data['_automatic_combined']
-    if data['_automatic_combined'] and data.get('_client') is None:data['_client']=LLMClient()
+    if data['_automatic_combined'] and data.get('translation_engine')!='offline' and data.get('_client') is None:
+        data['_client']=LLMClient()
     previous=data.get('_resume_row')
     if data.get('resume_from') and previous is None:previous=history.record(data['resume_from'])
     session=previous.get('checkpoint_session') if previous else data.get('_checkpoint_session',job['id'])
@@ -222,13 +254,14 @@ def _run(job,data):
         except Exception: pass  # Normal read errors are recorded per file below.
     from .work_progress import WorkProgress,format_callback
     paths = list(dict.fromkeys(os.path.abspath(p) for p in data['paths']))
-    work=WorkProgress(data['kind'],paths)
+    offline = data.get('translation_engine') == 'offline' and data['kind'] != 'check'
+    work=WorkProgress(data['kind'],paths,offline=offline)
     def progress(done,total,message,phase='check',detail=''):
         import time
         with LOCK:
             if job.get('resuming'):
                 counts=job.get('resume_counts',{})
-                reused=sum(counts.get(stage,0) for stage in (('translation','translation-zh','translation-multi') if phase=='translate' else ('review','review-zh','review-multi') if phase=='check' else ()))
+                reused=sum(counts.get(stage,0) for stage in (('translation','translation-zh','translation-multi','offline-translation') if phase=='translate' else ('review','review-zh','review-multi') if phase=='check' else ()))
                 detail=('正在恢复原任务；'+(f'已复用 {reused} 处断点；' if reused else (job.get('resume_notice','')+'；' if job.get('resume_notice') else ''))+(detail or message))
             job.update(done=done,total=total,message=message,phase=phase,detail=detail or message,activity_at=time.time())
             job.update(work.update(job.get('file_index',1)-1,phase,done,total,detail or message))
@@ -264,10 +297,18 @@ def _run(job,data):
                     def activity(phase,message,done=0,total=0):
                         if phase=='translate' and job.get('phase')=='translate':done,total=job.get('done',0),job.get('total',0)
                         progress(done,total,f'处理 {index+1}/{len(paths)}：{Path(path).name}',phase,detail=message)
-                    result = translate_file(path,glossary,references,folder,client=data.get('_client'),cancel=job['cancel'],workers=data.get('workers',3),translation_mode=data.get('translation_mode','faithful'),
-                        activity=activity,defer_visual=combined,**({'direction':data['direction']} if data.get('direction','zh-en')!='zh-en' else {}),
-                        progress=lambda n,t:progress(n,t,f'翻译 {index+1}/{len(paths)}：{Path(path).name}',
-                            'translate',detail=job.get('detail','正在翻译')))
+                    def translated_progress(n,t):
+                        progress(n,t,f'翻译 {index+1}/{len(paths)}：{Path(path).name}',
+                            'translate',detail=job.get('detail','正在翻译'))
+                    if offline:
+                        from .offline_translation import translate_document
+                        result=translate_document(path,folder,data['direction'],job['cancel'],
+                            progress=translated_progress,activity=activity)
+                    else:
+                        result = translate_file(path,glossary,references,folder,client=data.get('_client'),cancel=job['cancel'],workers=data.get('workers',3),translation_mode=data.get('translation_mode','faithful'),
+                            activity=activity,defer_visual=combined,**({'direction':data['direction']} if data.get('direction','zh-en')!='zh-en' else {}),
+                            progress=translated_progress)
+                    result.setdefault('direction', data.get('direction', 'zh-en'))
                     result.update(staged=final_only, output_mode=data.get('combined_output', 'both'),
                                   target_dir=str(Path(data.get('output_dir') or Path(path).parent).absolute()))
                     if private_delivery:
@@ -278,15 +319,22 @@ def _run(job,data):
                             progress(n,t,f'校对 {index+1}/{len(paths)}：{Path(path).name}','check',detail=str(message[0]) if message else '正在检查术语与格式')
                         review_progress.stage=lambda phase,n,t,message:progress(n,t,f'校对 {index+1}/{len(paths)}：{Path(path).name}',phase,detail=message)
                         progress(0,0,f'校对 {index+1}/{len(paths)}：{Path(result["path"]).name}', 'check')
-                        review = auto_review(result, glossary, references, job['cancel'],
-                            review_progress,
-                            on_finding=None if data.get('_automatic_combined') else lambda items: job.setdefault('partial_findings', []).extend(items),
-                            format_progress=format_callback(activity),
-                            client=data.get('_client'), workers=data.get('workers',3),on_export=None if data.get('_automatic_combined') else lambda:progress(0,0,f'保存校对结果 {index+1}/{len(paths)}：{Path(path).name}','export'))
+                        if offline:
+                            from .offline_review import review as review_offline
+                            review = review_offline(result, glossary, job['cancel'], review_progress)
+                        else:
+                            review = auto_review(result, glossary, references, job['cancel'],
+                                review_progress,
+                                on_finding=None if data.get('_automatic_combined') else lambda items: job.setdefault('partial_findings', []).extend(items),
+                                format_progress=format_callback(activity),
+                                client=data.get('_client'), workers=data.get('workers',3),on_export=None if data.get('_automatic_combined') else lambda:progress(0,0,f'保存校对结果 {index+1}/{len(paths)}：{Path(path).name}','export'))
                         reviews.append(review)
                         if data.get('_automatic_combined') and not job['cancel'].is_set():
-                            repair_pending_in_review(review,data.get('_client'),job['cancel'],review_progress)
+                            if not offline:
+                                repair_pending_in_review(review,data.get('_client'),job['cancel'],review_progress)
                             automatic_export(job,review,data,progress)
+                            if offline and result.get('staged'):
+                                publish_usable_translation(result, job['cancel'])
                         review_complete = result['review_status'] == 'complete'
                         if data.get('_automatic_combined'):
                             processing = review['stats'].get('review_processing_status', result['review_status'])
@@ -294,20 +342,7 @@ def _run(job,data):
                         if review_complete and not job['cancel'].is_set():
                             job['result']['completed_paths'].append(path)
                     else:
-                        direction=data.get('direction','zh-en')
-                        try:
-                            verify_translation_delivery(result['path'],direction,
-                                untranslated=result.get('untranslated',0),audit=result.get('output_audit'),source=path)
-                        except IncompleteTranslation:
-                            if not (result.get('translated') or result.get('partially_translated')):raise
-                            verify_translation_delivery(result['path'],direction,source=path,allow_incomplete=True)
-                            result.update(draft=True,draft_pending=True,translation_complete=False,status='needs_review')
-                        result.update(path=publish_translation_copy(result,result['target_dir'],job['cancel'],
-                            incomplete=result.get('draft_pending',False)),staged=False)
-                        if result.get('comparison_id'):
-                            from . import comparison
-                            try: comparison.update(result['comparison_id'],result['path'])
-                            except Exception: result['comparison_id']=None
+                        publish_usable_translation(result, job['cancel'])
                         if not output_needs_processing(result): job['result']['completed_paths'].append(path)
                     check_cancel(job['cancel'])
                     progress(1,1,f'已完成 {index+1}/{len(paths)} 个文件','export')
@@ -328,6 +363,13 @@ def _run(job,data):
                         outputs[-1].update(auto_reviewed=True, review_status='incomplete', status='needs_review')
                         outputs[-1]['needs_review'] = max(1, outputs[-1].get('needs_review', 0))
                         outputs[-1]['warnings'].append({'reason': '自动校对未完成，已保留译文：' + error_message(error), 'text': ''})
+                        if offline and outputs[-1].get('staged'):
+                            try:
+                                publish_usable_translation(outputs[-1], job['cancel'])
+                            except Cancelled:
+                                raise
+                            except Exception:
+                                logging.getLogger(__name__).warning('Could not publish the available offline translation', exc_info=True)
                     errors.append({'path':path,'error':error_message(error)})
             job['message'] = ('翻译并校对完成' if data['kind']=='translate_review' else '翻译完成') if not errors else '部分文件未完成'
         else:
@@ -403,12 +445,13 @@ def _run(job,data):
             if data.get('_automatic_combined'):
                 stats=combined_stats(job,reviews,outcome)
                 job['result'].update(automatic_combined=True,stats=stats)
+                if offline:job['result']['translation_engine']='offline'
                 job['result']['automatic_summary']={'applied':sum(o.get('corrected',0) for o in job['result'].get('outputs',[])),
                     'unapplied':sum(len(o.get('unapplied_changes',[])) for o in job['result'].get('outputs',[])),
                     'warnings':sum(len(o.get('warnings',[]))+len(o.get('layout_warnings',[])) for o in job['result'].get('outputs',[]))}
                 job['result'].pop('report',None);job.pop('partial_findings',None)
                 if outcome=='complete':
-                    job['message']='高精度翻译完成，最终文件已保存'
+                    job['message']='离线翻译并校对完成，最终文件已保存' if offline else '高精度翻译完成，最终文件已保存'
                 elif outcome=='partial' and any(o.get('auto_exported') or o.get('draft_pending') for o in job['result']['outputs']):
                     job['message']='可用译文已保存，仍有内容待处理'
             else:publish_combined_report(job, reviews, outcome)
@@ -549,7 +592,8 @@ def combined_stats(job, reviews, outcome):
     if job.get('error'): errors.append({'error':job['error']})
     states = [r['stats']['model_status'] for r in reviews]
     stats['model_status'] = 'cancelled' if outcome=='cancelled' else (
-        'not_started' if not reviews else 'unavailable' if all(s=='unavailable' for s in states) else 'partial' if errors or any(s!='complete' for s in states) else 'complete')
+        'not_started' if not reviews else 'not_requested' if all(s=='not_requested' for s in states)
+        else 'unavailable' if all(s=='unavailable' for s in states) else 'partial' if errors or any(s!='complete' for s in states) else 'complete')
     processing_states = [r['stats'].get('review_processing_status', r['stats']['model_status']) for r in reviews]
     stats['review_processing_status'] = 'cancelled' if outcome=='cancelled' else (
         'not_started' if not reviews else 'unavailable' if all(s=='unavailable' for s in processing_states)
@@ -576,7 +620,9 @@ def combined_report_data(outputs, reviews):
             'reference_warnings':output.get('reference_warnings',[]),
             'source':output['source'], 'target_dir':output['target_dir'], 'staged':output.get('staged',False),
             'translation_mode':output.get('translation_mode','faithful')}
-        if output.get('direction','zh-en')!='zh-en':
+        if output.get('translation_engine') == 'offline':
+            local['output_options'][output['path']]['translation_engine'] = 'offline'
+        if output.get('direction','zh-en')!='zh-en' or output.get('translation_engine')=='offline':
             local['output_options'][output['path']].update(direction=output['direction'],translation_pending=[
                 item for item in output.get('review_items',[]) if item.get('locator') and not item.get('image')])
         for key in ('source_language','target_language'):
@@ -669,9 +715,10 @@ def repair_pending_in_review(review,client,cancel,progress=None):
 def automatic_export(job,review,data,progress):
     """Compose the existing review and guarded export, without a second writer."""
     output=review['output'];path=output['path']
+    offline = output.get('translation_engine') == 'offline'
     report=combined_report_data([output],[review])
     report.update(include_ppt_notes=data.get('include_ppt_notes',False),_checkpoint_session=data['_checkpoint_session'],
-                  use_llm=True,_quality_client=data.get('_client'),_cancel=job['cancel'])
+                  use_llm=not offline,_quality_client=data.get('_client'),_cancel=job['cancel'])
     option=report.get('output_options',{}).get(path)
     if option is not None:
         option.update(verify_delivery=True,origin_fingerprint=output.get('source_fingerprint'),
@@ -736,7 +783,8 @@ def automatic_export(job,review,data,progress):
                    and f.source not in ('translation','quality','image')]
         output.setdefault('review_items',[]).extend({'slide':f.slide,'para':f.para,'reason':f.reason,
             'source_text':f.found_text,'translation':f.context} for f in remaining)
-        output['needs_review']=len(output['review_items'])+saved.get('needs_review',0)+(1 if review['stats']['model_status']!='complete' else 0)
+        processing = review['stats'].get('review_processing_status', review['stats']['model_status'])
+        output['needs_review']=len(output['review_items'])+saved.get('needs_review',0)+(1 if processing!='complete' else 0)
         output['consistency_hits']=0
         output['status']='needs_review' if pending_draft or output['needs_review'] or saved['failed'] else 'complete'
         if saved['failed']:
@@ -799,6 +847,7 @@ def _apply_report(data, report, progress=None, client=None):
     if overwrite and Path(path).suffix.lower() == '.pdf':
         raise ValueError('PDF 的处理结果保存为 Word，不能覆盖原 PDF。请使用另存。')
     option = report.get('output_options',{}).get(path,{})
+    offline = option.get('translation_engine') == 'offline'
     direction=option.get('direction',report.get('direction','zh-en'))
     multilingual=document_languages.extended(direction)
     source_language,target_language=document_languages.pair(direction)
@@ -868,6 +917,10 @@ def _apply_report(data, report, progress=None, client=None):
         if paragraph is None or paragraph.text != segment.text:
             failed.append({'segment_id':segment_id,'reason':'段落定位或内容发生变化'})
             continue
+        if is_pptx:
+            from .parameter_notation import is_pptx_field
+            if is_pptx_field(segment.text):
+                continue
         spans,accepted,owners = [],[],[]
         def pair_priority(pair):
             old,new=pair
@@ -898,8 +951,14 @@ def _apply_report(data, report, progress=None, client=None):
             candidates=[edit for match in matches for edit in styled_edits(match.group(),new,match.start())]
             from .text_integrity import IDENTIFIERS
             try:
-                from .translation_policy import validate_document_text
+                from .translation_policy import expands_product_code, removed_product_codes, validate_document_text
                 validate_document_text(old,new)
+                if matches and finding.source!='translation' and (automatic or (finding.method=='llm' and new==finding.suggested)):
+                    missing_codes=list(dict.fromkeys(code for match in matches for code in removed_product_codes(match.group(),new)))
+                    if missing_codes:
+                        raise ValueError('审校建议会删改原有产品型号（'+'、'.join(missing_codes)+'），该项已保留原内容。')
+                    if any(expands_product_code(match.group(),new) for match in matches):
+                        raise ValueError('审校建议给独立产品型号添加了说明，该项已保留原内容。')
                 if reverse:
                     if multilingual:
                         from .multilingual_documents import content_validate
@@ -1004,13 +1063,13 @@ def _apply_report(data, report, progress=None, client=None):
             if Path(input_path).suffix.lower()=='.docx':
                 box_adjustments,box_warnings=getattr(document,'_star_word_layout_result',([],[]))
                 layout_adjustments+=box_adjustments;fitting_warnings+=box_warnings
-            visual_warnings,visual_adjustments=review_pptx(input_path,temporary,document,changed_locators,original_layout,client or LLMClient(),reference=option.get('source'),**visual_options) if is_pptx else ([],[])
+            visual_warnings,visual_adjustments=review_pptx(input_path,temporary,document,changed_locators,original_layout,client or LLMClient(),reference=option.get('source'),**visual_options) if is_pptx and not offline else ([],[])
             layout_adjustments+=visual_adjustments
             if is_pptx:visual_warnings+=verify_styles(document,paragraphs,original_styles,changed_locators)
             if visual_warnings:logging.getLogger(__name__).warning('Private format follow-up: %s',[(w.get('slide'),w.get('locator')) for w in visual_warnings])
             notify(validate_phase,message='正在检查输出文件完整性')
             structure_warnings=officecli_bridge.compare(baseline,officecli_bridge.inspect(temporary)) if is_pptx else []
-            layout_warnings=[*visual_warnings,*structure_warnings,*fitting_warnings] if visual_warnings or not is_pptx else structure_warnings
+            layout_warnings=[*visual_warnings,*structure_warnings,*fitting_warnings] if offline or visual_warnings or not is_pptx else structure_warnings
             from .translation_audit import saved_residuals
             notify(validate_phase,message='正在复查保存后的可见中文，保护链接目标和域指令')
             if reverse:
@@ -1024,11 +1083,12 @@ def _apply_report(data, report, progress=None, client=None):
             if pdf_source:
                 from .pdf_quality import audit
                 output_audit=audit(temporary,pdf_expected,source=pdf_source,client=pdf_client,
-                    progress=lambda message,n,t:notify(audit_phase,n,t,message))
+                    progress=lambda message,n,t:notify(audit_phase,n,t,message),**({'visual':False} if offline else {}))
             if option.get('verify_delivery'):
                 try:
                     verify_translation_delivery(temporary,direction,untranslated=sum(
-                        item['editable'] or item['source'] in ('numbering','package_text') for item in final_residuals),
+                        item['editable'] or item['source'] in ('numbering','package_text') for item in final_residuals)
+                        or (len(option.get('translation_pending', [])) if offline and not reverse else 0),
                         audit=output_audit,source=origin)
                 except IncompleteTranslation:
                     if not option.get('can_save_draft') and not reverse_repaired:raise
@@ -1070,13 +1130,13 @@ def _apply_report(data, report, progress=None, client=None):
             if Path(input_path).suffix.lower()=='.docx':
                 box_adjustments,box_warnings=getattr(document,'_star_word_layout_result',([],[]))
                 layout_adjustments+=box_adjustments;fitting_warnings+=box_warnings
-            visual_warnings,visual_adjustments=review_pptx(input_path,temporary,document,changed_locators,original_layout,client or LLMClient(),reference=option.get('source'),**visual_options) if is_pptx else ([],[])
+            visual_warnings,visual_adjustments=review_pptx(input_path,temporary,document,changed_locators,original_layout,client or LLMClient(),reference=option.get('source'),**visual_options) if is_pptx and not offline else ([],[])
             layout_adjustments+=visual_adjustments
             if is_pptx:visual_warnings+=verify_styles(document,paragraphs,original_styles,changed_locators)
             if visual_warnings:logging.getLogger(__name__).warning('Private format follow-up: %s',[(w.get('slide'),w.get('locator')) for w in visual_warnings])
             notify(validate_phase,message='正在检查输出文件完整性')
             structure_warnings=officecli_bridge.compare(baseline,officecli_bridge.inspect(temporary)) if is_pptx else []
-            layout_warnings=[*visual_warnings,*structure_warnings,*fitting_warnings] if visual_warnings or not is_pptx else structure_warnings
+            layout_warnings=[*visual_warnings,*structure_warnings,*fitting_warnings] if offline or visual_warnings or not is_pptx else structure_warnings
             from .translation_audit import saved_residuals
             notify(validate_phase,message='正在复查保存后的可见中文，保护链接目标和域指令')
             if reverse:
@@ -1090,7 +1150,7 @@ def _apply_report(data, report, progress=None, client=None):
             if pdf_source:
                 from .pdf_quality import audit
                 output_audit=audit(temporary,pdf_expected,source=pdf_source,client=pdf_client,
-                    progress=lambda message,n,t:notify(audit_phase,n,t,message))
+                    progress=lambda message,n,t:notify(audit_phase,n,t,message),**({'visual':False} if offline else {}))
             def guard_original():
                 if store.fingerprint(path) != report['hashes'][path]:
                     raise ValueError('覆盖前原文件已变化，请重新校对。')
@@ -1152,6 +1212,9 @@ def _apply_report(data, report, progress=None, client=None):
     pending_translation=[f for f in report['findings'] if f.file_path==path
         and f.reason.startswith(('翻译待核对：','英译中未完成：','多语言翻译未完成：')) and not f.applied]
     pending_count=len(unresolved_locations) if 'translation_pending' in option else len(pending_translation)
+    pending_english_translation=len(final_residuals)
+    if offline and not reverse:
+        pending_english_translation=max(pending_english_translation,len(option.get('translation_pending', [])))
     detail='结果' if report.get('_cancel') is not None else '报告'
     content_warnings=[f'已保存可用文件；仍有 {pending_count} 处翻译待核对，请查看{detail}中的对应位置。'] if pending_count else []
     if final_residuals:content_warnings.append(f'输出复查仍发现 {len(final_residuals)} 处可见中文，已保留内容和原有链接；当前文件不能视为完整英文。')
@@ -1161,5 +1224,5 @@ def _apply_report(data, report, progress=None, client=None):
     if pending_images:
         content_warnings.append(f'原 PDF 仍有图片文字或读取问题未解决，请查看{detail}中的图片位置。有效文件已保存。')
     return {'output':output,'report_path':path,'comparison_id':option.get('comparison_id'),'applied_count':len(done),'failed':failed,'overwritten':overwrite,'finding_updates':updates,'content_warnings':content_warnings,'draft_pending':pending_draft,
-            'remaining_chinese':final_residuals,'untranslated':pending_count if reverse else len(final_residuals),'output_audit':output_audit,
-            'format_review':visual_audit,'layout_warnings':layout_warnings,'layout_adjustments':layout_adjustments,'layout_checked':is_pptx and not layout_warnings,'needs_review':len(layout_warnings)+len(final_residuals)+pending_images+len((output_audit or {}).get('issues',[]))}
+            'remaining_chinese':final_residuals,'untranslated':pending_count if reverse else pending_english_translation,'output_audit':output_audit,
+            'format_review':visual_audit,'layout_warnings':layout_warnings,'layout_adjustments':layout_adjustments,'layout_checked':is_pptx and not offline and not layout_warnings,'needs_review':len(layout_warnings)+len(final_residuals)+pending_images+len((output_audit or {}).get('issues',[]))}

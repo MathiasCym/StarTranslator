@@ -1,6 +1,6 @@
 /* The same plain-text editor is used by desktop and the owned LAN session. */
 ;(() => {
-  window.StarTextTranslation = { mount({ button, request, prefix, host, languagesPath, onOpen = () => true, onClose = () => {}, ready = async () => {} }) {
+  window.StarTextTranslation = { mount({ button, request, prefix, host, languagesPath, openLanguagePacks, onOpen = () => true, onClose = () => {}, ready = async () => {} }) {
     const dialog = host || document.createElement('section')
     dialog.className = 'text-translator text-inline'
     dialog.hidden = true
@@ -8,14 +8,25 @@
     dialog.innerHTML = `<h2 id="textTranslationTitle" class="sr-only">文本翻译</h2>
       <div class="text-toolbar"><label>源语言 <select data-source-language aria-label="文本源语言"></select></label><button type="button" data-swap aria-label="交换语言，已有完整译文时同时交换文本" title="交换语言">⇄</button><label>目标语言 <select data-target-language aria-label="文本目标语言"></select></label><button type="button" data-clear>清空</button></div>
       <div class="text-editors"><label><span class="text-editor-heading">原文 <span data-count>0 / 20,000 字符</span></span><textarea data-source maxlength="20000" placeholder="粘贴或输入需要翻译的文本…" spellcheck="false"></textarea></label><label><span class="text-editor-heading">译文</span><textarea data-target readonly placeholder="译文将在这里显示…" spellcheck="false"></textarea></label></div>
-      <div class="text-feedback"><progress max="100" hidden aria-label="文本翻译进度"></progress><p data-status role="status" aria-live="polite"></p><p data-error role="alert" hidden></p></div>
-      <footer class="text-actions"><button type="button" data-copy disabled>复制译文</button><button type="button" data-retry hidden>重试未完成段落</button><button type="button" data-cancel hidden>取消翻译</button><button type="button" data-start class="primary">开始翻译</button></footer>`
+      <div class="text-feedback"><p id="textOfflineNotice" class="offline-translation-notice" hidden>离线翻译可能出现漏译或误译，请核对关键内容。</p><progress max="100" hidden aria-label="文本翻译进度"></progress><p data-status role="status" aria-live="polite"></p><p data-error role="alert" hidden></p></div>
+      <footer class="text-actions"><button type="button" data-copy disabled>复制译文</button>
+        <div class="translation-engine-actions">
+          <fieldset class="translation-engine-choice" data-engine>
+            <legend class="sr-only">文本翻译引擎</legend>
+            <label><input class="sr-only" type="radio" name="textEngine" value="configured" checked><span>模型翻译</span></label>
+            <label><input class="sr-only" type="radio" name="textEngine" value="offline" aria-describedby="textOfflineNotice"><span>离线翻译</span></label>
+          </fieldset>
+          ${openLanguagePacks ? '<button class="engine-packs" type="button" data-language-packs aria-label="管理离线语言包" aria-haspopup="dialog" aria-controls="offlineLanguagePacks" hidden>语言包</button>' : ''}
+        </div>
+        <button type="button" data-retry hidden>重试未完成段落</button><button type="button" data-cancel hidden>取消翻译</button><button type="button" data-start class="primary">开始翻译</button></footer>`
     if (!host) document.querySelector('main').append(dialog)
     const find = selector => dialog.querySelector(selector)
     const source = find('[data-source]'), target = find('[data-target]'), sourceLanguage = find('[data-source-language]'), targetLanguage = find('[data-target-language]')
+    const engine=find('[data-engine]'), offline=find('[name=textEngine][value=offline]'), packsButton=find('[data-language-packs]')
     const status = find('[data-status]'), errorBox = find('[data-error]'), progress = find('progress')
     let active = null, busy = false, complete = false, submitting = false, polling = false, inputSnapshot = null, languagesReady = false, opening = false
-    const matches = () => inputSnapshot && source.value === inputSnapshot.text && sourceLanguage.value === inputSnapshot.source_language && targetLanguage.value === inputSnapshot.target_language
+    let onlinePair = null
+    const matches = () => inputSnapshot && source.value === inputSnapshot.text && sourceLanguage.value === inputSnapshot.source_language && targetLanguage.value === inputSnapshot.target_language && offline.checked === (inputSnapshot.translation_engine === 'offline')
     function message(text, error = false) {
       if (error) { errorBox.textContent = text; errorBox.hidden = false }
       else { status.textContent = text; errorBox.hidden = true }
@@ -23,6 +34,9 @@
     function controls() {
       const locked = busy || submitting
       source.disabled = sourceLanguage.disabled = targetLanguage.disabled = locked
+      engine.disabled=locked
+      if (packsButton) packsButton.hidden = !offline.checked
+      find('#textOfflineNotice').hidden = !offline.checked
       find('[data-start]').disabled = locked || !languagesReady || sourceLanguage.value === targetLanguage.value || !source.value.trim()
       find('[data-swap]').disabled = locked || !languagesReady
       find('[data-clear]').disabled = locked
@@ -30,6 +44,19 @@
       find('[data-copy]').disabled = !target.value || locked
       find('[data-retry]').hidden = locked || !active || complete || !matches()
       dialog.setAttribute('aria-busy', String(locked))
+    }
+    function languageControls() {
+      const languages = window.StarDocumentLanguages
+      for (const option of sourceLanguage.options) {
+        option.disabled = option.hidden = offline.checked && !languages.names[option.value]
+      }
+      if (offline.checked && !languages.names[sourceLanguage.value]) sourceLanguage.value = 'zh-CN'
+      if (offline.checked) targetLanguage.value = languages.preferredTarget(sourceLanguage.value,targetLanguage.value,true)
+      for (const option of targetLanguage.options) {
+        option.disabled = option.hidden = offline.checked && !languages.targetAvailable(sourceLanguage.value,option.value,true)
+      }
+      source.lang = sourceLanguage.value; target.lang = targetLanguage.value
+      controls()
     }
     function show(job) {
       active = job.id; busy = ['queued', 'running'].includes(job.status)
@@ -66,6 +93,7 @@
         await ready()
         if (!languagesReady || sourceLanguage.value === targetLanguage.value) throw Error('请选择不同的源语言和目标语言。')
         const body = { text: source.value, source_language: sourceLanguage.value, target_language: targetLanguage.value, kind: 'text' }
+        if (offline.checked) body.translation_engine='offline'
         if (retry && active) body.retry_of = active
         const job = await request('POST', prefix, body)
         inputSnapshot = { ...body }
@@ -88,7 +116,7 @@
           for (const select of [sourceLanguage,targetLanguage]) select.replaceChildren(...data.languages.map(language => new Option(language.name,language.code)))
           sourceLanguage.value = 'zh-CN'; targetLanguage.value = 'en-US'; languagesReady = true
           message(data.warning || '', !!data.warning)
-          controls()
+          languageControls()
         }
       } catch (error) { message(error.message + ' 可再次点击“文本翻译”重试。',true) }
       finally { opening = false }
@@ -97,12 +125,18 @@
     button.addEventListener('click', open)
     find('[data-start]').onclick = () => start(false)
     find('[data-retry]').onclick = () => start(true)
+    engine.onchange = () => {
+      if (offline.checked && languagesReady) onlinePair = [sourceLanguage.value,targetLanguage.value]
+      else if (onlinePair) [sourceLanguage.value,targetLanguage.value] = onlinePair
+      languageControls()
+    }
+    if (packsButton) packsButton.onclick = openLanguagePacks
     find('[data-cancel]').onclick = async () => {
       try { await request('POST', `${prefix}/${active}/cancel`, {}); message('正在结束当前请求，完成部分会保留。') }
       catch (error) { message(error.message, true) }
     }
     source.addEventListener('input', () => { find('[data-count]').textContent = `${source.value.length.toLocaleString()} / 20,000 字符`; controls() })
-    for (const select of [sourceLanguage,targetLanguage]) select.onchange = () => { source.lang = sourceLanguage.value; target.lang = targetLanguage.value; controls() }
+    for (const select of [sourceLanguage,targetLanguage]) select.onchange = languageControls
     find('[data-clear]').onclick = () => {
       source.value = target.value = ''; complete = false; active = null; source.dispatchEvent(new Event('input'))
       message(''); source.focus()
@@ -113,7 +147,7 @@
       if (reuse) { const original = source.value; source.value = target.value; target.value = original }
       else target.value = ''
       complete = false; active = null; source.dispatchEvent(new Event('input')); source.focus()
-      source.lang = sourceLanguage.value; target.lang = targetLanguage.value
+      languageControls()
       message(reuse ? '已交换语言与文本，请点击“开始翻译”。' : '已交换语言，请核对原文后开始翻译。')
     }
     find('[data-copy]').onclick = async () => {

@@ -16,8 +16,9 @@ os.environ['NOVATERM_DATA_DIR']=str(FOLDER/'profile')
 from pptx import Presentation
 from pptx.util import Inches,Pt
 from backend.pptx_visual_review import render_pages,_objects,_native_issues
-from backend.multilingual_typography import font_for
+from backend.multilingual_typography import FONTS
 from backend.glossary.store import fingerprint
+from backend.replacer.pptx_layout import Metrics
 
 LABELS={'en-US':('Parameters','Refresh rate','Model'),
         'zh-CN':('参数','刷新频率','型号'),
@@ -27,6 +28,9 @@ LABELS={'en-US':('Parameters','Refresh rate','Model'),
 result={'passed':False,'modelRequests':0,'customerDocumentsSent':False,
         'existingProfileModified':False,'checks':[]}
 try:
+    with Metrics() as metrics:
+        fixture_fonts={language:next((face for face in choices if metrics.has_font(face)),'Arial')
+                       for language,choices in FONTS.items()}
     paths=[]
     for bad in (False,True):
         deck=Presentation()
@@ -42,11 +46,21 @@ try:
                     if cell.is_spanned:continue
                     for paragraph in cell.text_frame.paragraphs:
                         for run in paragraph.runs:
-                            run.font.size=Pt(16);run.font.name=font_for(language) or 'Arial'
+                            run.font.size=Pt(16);run.font.name=fixture_fonts.get(language,'Arial')
         path=FOLDER/('overflow.pptx' if bad else 'fitting.pptx');deck.save(path);paths.append(path)
     before=[fingerprint(p) for p in paths]
     source,output=[render_pages(p,FOLDER/label,native_only=True) for p,label in zip(paths,('fitting','overflow'))]
     assert source['native'] and output['native']
+    selected=render_pages(paths[0],FOLDER/'selected',native_only=True,pages=[2,4])
+    single=render_pages(paths[0],FOLDER/'single',native_only=True,page=3)
+    for manifest,numbers in ((selected,[2,4]),(single,[3])):
+        assert manifest['native'] and manifest['total']==len(LABELS)
+        assert [page['file'] for page in manifest['pages']]==[f'page-{number}.png' for number in numbers]
+        for page,number in zip(manifest['pages'],numbers):
+            baseline=source['pages'][number-1]
+            assert page['shapes']==baseline['shapes']
+            assert page['image'].read_bytes()==baseline['image'].read_bytes()
+    result['selectedPagesEqualFullRender']=True
     objects=_objects(Presentation(paths[0]))
     for index,language in enumerate(LABELS):
         page=source['pages'][index]

@@ -56,7 +56,9 @@ def _describe_unreviewed(unreviewed):
 
 def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
                    references=None, cancel=None, on_finding=None, workers=3, expect_english=False, checkpoint_origin=None):
-    checked = [s for s in segments if s.source not in ('image','group') and s.text.strip()]
+    from ..parameter_notation import is_fixed_pptx_parameter
+    checked = [s for s in segments if s.source not in ('image','group') and s.text.strip()
+               and not is_fixed_pptx_parameter(s)]
     from ..review_format import attach,normalize_suggestion
     if use_llm:attach(checked)
     findings = check_rules(checked, glossary)

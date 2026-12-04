@@ -107,7 +107,13 @@ class LanguageTests(unittest.TestCase):
 
  def test_code_blocks_and_inline_code_are_preserved_and_wrong_code_is_repaired(self):
   source='说明\n```python\nprint("中文")\n```\n结束'
-  job=self.run_job(source,'zh-CN','en-US',Client([{'translation':'Description'},OK,{'translation':'End'},OK]),humanize=True)
+  class CodeBlockClient:
+      def chat_json(self, prompt, *, system, **_):
+          if system.startswith('复核'):
+              return OK
+          translations = {'说明': 'Description', '结束': 'End'}
+          return {'translation': translations[json.loads(prompt)['待译原文']]}
+  job=self.run_job(source,'zh-CN','en-US',CodeBlockClient(),humanize=True)
   self.assertEqual(job['result']['translation'],'Description\n```python\nprint("中文")\n```\nEnd')
   source='说明\n ```python\nprint("中文")\n````\n结束'
   protected=[block['source'] for block in languages.blocks(source,text.pieces) if block.get('protected')]

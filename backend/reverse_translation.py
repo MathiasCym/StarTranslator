@@ -207,9 +207,12 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
     consumed={member.locator for values in inline.values() for member in values[1:]}
     todo=[(s,inline.get(s.locator,[s])) for s in segments if s.editable and s.locator not in consumed
           and any(needs_translation(v.text) for v in inline.get(s.locator,[s]))]
+    is_ppt = Path(path).suffix.lower() == '.pptx'
+    if is_ppt:
+        from .parameter_notation import is_pptx_field
+        todo=[(s,members) for s,members in todo if not is_pptx_field(''.join(m.text for m in members))]
     total=sum(len(members) for _,members in todo)
     if not todo: raise ValueError('未发现可翻译的英文正文。图片内文字保持原样。')
-    is_ppt = Path(path).suffix.lower() == '.pptx'
     mode = translation_mode if is_ppt else 'faithful'
     original = capture_layout(document, [s.locator for s in segments if s.editable]) if is_ppt else None
     styles = capture_styles(paragraphs) if is_ppt else None
@@ -381,7 +384,9 @@ def check_segments(segments, glossary, use_llm=True, *, client=None, cancel=None
     from .document_translation_policy import REVIEW_SCOPE
     cancel = cancel or __import__('threading').Event()
     client = client or LLMClient() if use_llm else None
-    editable = [s for s in segments if s.editable and any(c.isalnum() for c in prose(s.text))]
+    from .parameter_notation import is_fixed_pptx_parameter
+    editable = [s for s in segments if s.editable and not is_fixed_pptx_parameter(s)
+                and any(c.isalnum() for c in prose(s.text))]
     from .review_format import attach,hints,normalize_suggestion
     attach(editable)
     if aligned_sources is None and hasattr(references,'aligned_sources'):

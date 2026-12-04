@@ -32,23 +32,31 @@ function setProgress(progress,value,active) {
 }
 function showError(error) { $('error').textContent = error.message; $('error').hidden = false }
 function action(id, fn) { $(id).onclick = async () => { try { await fn() } catch(e) { showError(e) } } }
-let documentTranslation='zh-en',documentCheck='zh-en'
+let documentTranslation='zh-en',documentCheck='zh-en',documentOffline='zh-en'
 try {documentTranslation=StarDocumentLanguages.direction(...StarDocumentLanguages.pair(localStorage.getItem('star-shared-document-pair')));documentCheck=StarDocumentLanguages.direction(...StarDocumentLanguages.pair(localStorage.getItem('star-shared-document-check')))} catch {}
 function saveDocumentLanguages(){try{localStorage.setItem('star-shared-document-pair',documentTranslation);localStorage.setItem('star-shared-document-check',documentCheck)}catch{}}
 function renderDocumentLanguages(){
  const checking=document.querySelector('[name=kind]:checked').value==='check'
+ const offline=$('sharedEngine').value==='offline'
  StarDocumentLanguages.configure($('documentDirection'),'check',documentCheck)
- StarDocumentLanguages.configurePair($('documentSource'),$('documentTarget'),documentTranslation)
+ const selected=StarDocumentLanguages.configurePair($('documentSource'),$('documentTarget'),offline?documentOffline:documentTranslation,offline)
+ if(offline)documentOffline=selected
  $('documentCheckLanguage').hidden=!checking;$('documentTranslationLanguages').hidden=checking
 }
-$('documentSource').onchange=()=>{
- const [oldSource,oldTarget]=StarDocumentLanguages.pair(documentTranslation),source=$('documentSource').value
- documentTranslation=StarDocumentLanguages.direction(source,source===oldTarget?oldSource:oldTarget)
- saveDocumentLanguages();renderDocumentLanguages()
+function selectDocumentPair(source,target){
+ const offline=$('sharedEngine').value==='offline'
+ const selected=StarDocumentLanguages.direction(source,StarDocumentLanguages.preferredTarget(source,target,offline))
+ if(offline)documentOffline=selected
+ else {documentTranslation=selected;saveDocumentLanguages()}
+ renderDocumentLanguages()
 }
-$('documentTarget').onchange=()=>{documentTranslation=StarDocumentLanguages.direction($('documentSource').value,$('documentTarget').value);saveDocumentLanguages();renderDocumentLanguages()}
+$('documentSource').onchange=()=>{
+ const [oldSource,oldTarget]=StarDocumentLanguages.pair($('sharedEngine').value==='offline'?documentOffline:documentTranslation),source=$('documentSource').value
+ selectDocumentPair(source,source===oldTarget?oldSource:oldTarget)
+}
+$('documentTarget').onchange=()=>selectDocumentPair($('documentSource').value,$('documentTarget').value)
 $('documentDirection').onchange=()=>{documentCheck=$('documentDirection').value;saveDocumentLanguages()}
-$('swapDocumentLanguages').onclick=()=>{const [source,target]=StarDocumentLanguages.pair(documentTranslation);documentTranslation=StarDocumentLanguages.direction(target,source);saveDocumentLanguages();renderDocumentLanguages()}
+$('swapDocumentLanguages').onclick=()=>selectDocumentPair($('documentTarget').value,$('documentSource').value)
 function mode() {
   const kind=document.querySelector('[name=kind]:checked').value,hasPresentation=[...$('files').files].some(file=>/\.pptx$/i.test(file.name))
   renderDocumentLanguages()
@@ -57,18 +65,26 @@ function mode() {
   $('sharedLlmOption').hidden = kind !== 'check'
   $('speakerNotesOption').hidden=!hasPresentation
   if(!hasPresentation)$('includePptNotes').checked=false
-  $('outputField').hidden=kind!=='translate_review'; $('translationOptions').hidden=kind==='check'||!hasPresentation
+  $('sharedEngineField').hidden=kind==='check'
+  const showOfflineNotice=kind!=='check'&&$('sharedEngine').value==='offline'
+  $('sharedOfflineNotice').hidden=!showOfflineNotice
+  if(showOfflineNotice)$('sharedEngine').setAttribute('aria-describedby','sharedOfflineNotice')
+  else $('sharedEngine').removeAttribute('aria-describedby')
+  $('outputField').hidden=kind!=='translate_review'; $('translationOptions').hidden=kind==='check'||!hasPresentation||$('sharedEngine').value==='offline'
   if(!hasPresentation){document.querySelector('[name=translationMode][value=faithful]').checked=true;$('translationOptions').querySelector('.translation-help-button').setAttribute('aria-expanded','false');$('translationOptions').querySelector('.translation-help').hidden=true}
 }
-document.querySelectorAll('[name=kind]').forEach(el => el.onchange = mode); mode()
+document.querySelectorAll('[name=kind]').forEach(el => el.onchange = mode); $('sharedEngine').onchange=mode; mode()
 for (const [id,label] of [['files','fileNames'],['references','referenceNames']]) $(id).onchange = () => { $(label).textContent = [...$(id).files].map(f=>f.name).join('、'); mode() }
 $('form').onsubmit = async event => {
   event.preventDefault(); if (uploading || !$('files').files.length) return
   $('error').hidden = true
   const form = new FormData(), kind = document.querySelector('[name=kind]:checked').value
+  const offline = kind !== 'check' && $('sharedEngine').value === 'offline'
   for (const file of $('files').files) form.append('files',file)
   for (const file of $('references').files) form.append('references',file)
-  form.append('options',JSON.stringify({kind,direction:kind==='check'?documentCheck:documentTranslation,translation_mode:document.querySelector('[name=translationMode]:checked').value,combined_output:$('outputMode').value,use_llm:$('useLlm').checked,include_ppt_notes:$('includePptNotes').checked,workers:$('parallelWork').checked?3:1}))
+  form.append('options',JSON.stringify({kind,direction:kind==='check'?documentCheck:offline?documentOffline:documentTranslation,
+    ...(offline ? {translation_engine:'offline'} : {}),
+    translation_mode:document.querySelector('[name=translationMode]:checked').value,combined_output:$('outputMode').value,use_llm:!offline&&$('useLlm').checked,include_ppt_notes:$('includePptNotes').checked,workers:$('parallelWork').checked?3:1}))
   uploading = true; $('submit').disabled = true; $('uploadProgress').hidden = false; setProgress($('uploadProgress'),0,true)
   try {
     const job = await new Promise((resolve,reject) => {
@@ -138,7 +154,8 @@ function renderDetail() {
   const reportHtml=report?`<h3 id="sharedReviewHeading" tabindex="-1">校对报告 · ${(report.findings||[]).length} 项建议</h3><p class="hint">${report.stats?.model_status==='complete'?'校对完成，确认建议后保存。':'请查看检查范围和提示；未完成的检查不能视为全文通过。'}</p><p class="hint">${report.stats?.consistency_hits?`${report.stats.consistency_hits} 项全文用语统一建议。`:''} ${esc((report.stats?.warnings||[]).join('\n'))}</p><div class="filters"><select id="reportFile" aria-label="选择报告文档">${(report.files||[]).map((f,i)=>`<option value="${i}">${esc(f.name)}</option>`).join('')}</select><select id="reportFilter" aria-label="筛选建议"><option value="pending">未替换</option><option value="applied">已替换</option><option value="all">全部建议</option></select><select id="reportType" aria-label="筛选建议类型"><option value="all">全部类型</option><option value="rule">术语规范</option><option value="consistency">全文一致性</option><option value="llm">深度审校</option><option value="translation">未完成翻译</option></select></div><div class="review-selection"><label><input id="selectAllSuggestions" type="checkbox">全选当前建议</label><span id="selectionCount" class="hint"></span></div><div id="findings"></div><div class="review-controls"><button id="reportCompare" class="comparison-button" hidden>${PageComparison.buttonContent}</button><button id="saveReview" class="primary"${noSuggestions?' hidden':''}>应用所选并保存</button>${job.kind==='translate_review'||noSuggestions?`<button id="saveUnchanged"${noSuggestions?' class="primary"':''}>${noSuggestions?'保存译文':'不应用建议，保存译文'}</button>`:''}</div><p id="savedMessage" class="hint" role="status" aria-live="polite">${esc(draft.savedMessage||'')}</p>`:''
   const remaining=(report?.findings||[]).filter(f=>f.source!=='translation'&&!f.applied&&f.review_status!=='superseded').length
   const reviewGuide=report?`<div class="review-guide"><div><strong>${remaining?`有 ${remaining} 项校对建议供你确认`:'查看本次检查报告'}</strong><p class="hint">${remaining?'建议不会自动应用，请查看原因与上下文后选择采纳、编辑或保留译文。':'查看检查范围、提示和已采用的修改；需要保存时请使用报告中的保存按钮。'}</p></div><button id="jumpToReview" class="primary">${remaining?'查看并处理建议':'查看校对报告'}</button></div>`:''
-  const automatic=result.automatic_combined?`<p class="hint">高精度翻译已自动应用 ${result.automatic_summary?.applied||0} 处修改${(result.outputs||[]).some(o=>o.auto_exported)?'并保存最终文件':''}。${(result.outputs||[]).some(o=>o.needs_review)?'未解决的位置列在下方，请结合原稿核对。':'可直接查看原译对照或下载文件。'}</p>`:''
+  const automaticLabel=result.translation_engine==='offline'?'离线校对':'高精度翻译'
+  const automatic=result.automatic_combined?`<p class="hint">${automaticLabel}已自动应用 ${result.automatic_summary?.applied||0} 处修改${(result.outputs||[]).some(o=>o.auto_exported)?'并保存最终文件':''}。${(result.outputs||[]).some(o=>o.needs_review)?'未解决的位置列在下方，请结合原稿核对。':'可直接查看原译对照或下载文件。'}</p>`:''
   $('results').innerHTML=`<p class="error">${esc([job.error,result.transport_interruption?.message,...(result.errors||[]).map(e=>(e.path?e.path+'：':'')+e.error)].filter(Boolean).join('\n'))}</p>${automatic}${reviewGuide}${outputs}${reportHtml}${downloadMarkup(job)}`
   $('results').querySelectorAll('[data-compare]').forEach(b=>b.onclick=async()=>{try{comparisonBase=`/shared/jobs/${job.id}/comparison/${b.dataset.compare}`;comparison=await api(comparisonBase);openComparison()}catch(e){showError(e)}})
   if(!report) return

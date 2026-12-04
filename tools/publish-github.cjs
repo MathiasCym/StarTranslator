@@ -5,9 +5,17 @@ if(!token)throw Error('GitHub Actions publishing token is required')
 const tag='v'+pkg.version,api='https://api.github.com/repos/'+repository
 async function call(method,url,body,headers={}){const response=await fetch(url,{method,headers:{Accept:'application/vnd.github+json',Authorization:'Bearer '+token,'X-GitHub-Api-Version':'2022-11-28',...headers},body:body===undefined?undefined:Buffer.isBuffer(body)?body:JSON.stringify(body)});if(response.status===404)return null;if(!response.ok)throw Error('GitHub publishing failed: HTTP '+response.status);return response.status===204?null:response.json()}
 ;(async()=>{
- const existing=await call('GET',api+'/releases/tags/'+tag)
+ const offlineAssets=require('../build/offline-release-assets.json')[pkg.version]||[]
+ const existing=await call('GET',api+'/releases/tags/'+tag)||
+  (offlineAssets.length ? (await call('GET',api+'/releases?per_page=30')).find(release=>release.tag_name===tag) : null)
  const {repairPlan,preserveRelease}=require('./release-repair.cjs'),repair=repairPlan(existing,pkg.version,JSON.parse(fs.readFileSync(path.join(root,'build/release-repairs.json'))))
  if(existing&&!existing.draft&&!repair){console.log('Version already published; existing assets retained.');return}
+ for(const expected of offlineAssets){
+  const asset=existing?.assets.find(item=>item.name===expected.name)
+  if(asset?.state!=='uploaded'||asset.size!==expected.size||asset.digest!=='sha256:'+expected.sha256){
+   throw Error('Missing or invalid draft language pack: '+expected.name)
+  }
+ }
  if(repair){
   const previous=await call('GET',api+'/git/ref/tags/'+tag)
   if(previous?.object.type!=='commit'||!existing.draft&&previous.object.sha!==repair.sourceCommit)throw Error('Release repair tag changed; previous release retained')
@@ -41,6 +49,7 @@ async function call(method,url,body,headers={}){const response=await fetch(url,{
   const asset=await call('POST',release.upload_url.split('{')[0]+'?name='+encodeURIComponent(filename),bytes,{'Content-Type':'application/octet-stream','Content-Length':String(bytes.length)})
   if(asset.size!==bytes.length||asset.digest!=='sha256:'+crypto.createHash('sha256').update(bytes).digest('hex'))throw Error('Uploaded release asset verification failed')
  }
- await call('PATCH',api+'/releases/'+release.id,{draft:false,make_latest:'true',body:match?.[1].trim()||'',target_commitish:process.env.GITHUB_SHA},{'Content-Type':'application/json'})
+ const notes=[match?.[1].trim(),...offlineAssets.map(asset=>`- [${asset.name}](https://github.com/${repository}/releases/download/${tag}/${asset.name})`)].filter(Boolean).join('\n\n')
+ await call('PATCH',api+'/releases/'+release.id,{draft:false,make_latest:'true',body:notes,target_commitish:process.env.GITHUB_SHA},{'Content-Type':'application/json'})
  console.log(JSON.stringify({published:true,version:pkg.version,url:'https://github.com/'+repository+'/releases/tag/'+tag,size:installer.length,sha256:sha}))
 })().catch(error=>{console.error(error.message);process.exitCode=1})

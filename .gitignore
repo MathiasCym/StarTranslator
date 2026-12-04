@@ -1,6 +1,7 @@
 # Local runtimes and reproducible build output
 node_modules/
 vendor/update-helper/
+vendor/offline-translation/
 python-runtime/
 dist/
 website/dist/

@@ -8,6 +8,7 @@ import threading
 import time
 import logging
 from pathlib import Path
+from zipfile import ZipFile
 from . import officecli_bridge
 from .replacer.pptx_geometry import walk_shapes, bounds, has_text_frame
 from .replacer.pptx_layout import fit_document
@@ -24,7 +25,8 @@ SYSTEM='''你是演示文稿版式审查员。必须观察两张页面图像：�
 对象清单中 source_font_sizes 是中文原稿的字号。英文已经压缩或有充足空白时，优先恢复接近原稿的可读字号，不能将先前自动缩小的字号作为新的上限；同页仅对相同层级且空间相近的文字协调字号，不要让一个狭窄标签拉低所有文字。原稿字号不是绝对限制，由你结合整页判断。
 发现遮挡时优先利用空白、换行和文字区域调整；确需局部缩小时也给出具体字号（原字号不低于12点的正文不得降到12点以下），不能将整页文字整体压小来掩盖问题。
 对有明确视觉依据、确实可安全放大的文字，在 adjustments 中给出最大文字字号 font_size（点）及可选 width、height（整个文字框的页面坐标尺寸，点），需要多行时明确指定 wrap:true。也可以保持字号、扩展文字区域或开启换行来消除裁切。尺寸要容纳内边距及完整行高。保持局部大小比例、颜色及加粗；不调整图片、图表外框、表格或装饰。文字明显偏小且存在安全留白时必须提出调整；无法安全调整则在 issues 说明具体障碍。无需修改时 adjustments 为空。
-只返回 JSON {"reviewed":true,"issues":[{"shape_id":整数或null,"kind":"clipping|overlap|crowded|inconsistent_size|other","reason":"简短中文问题描述"}],"adjustments":[{"shape_id":整数,"font_size":18,"width":200,"height":60,"reason":"简短中文判断依据"}]}。不要给出新的左上角坐标或移动任何对象。
+逐框比较字号及文字实际位置，尤其是并列栏目的条目和留空形成的间距。source_paragraphs 和 current_paragraphs 是实际渲染后的非空段落位置，index 从 0 开始，同序号可对照。以原稿段落起始位置为目标。字号已合适、位置正常的框保留；需要恢复原行距和空行节奏时明确设 restore_source_spacing:true。单独的 Bit、HZ、数值单位和 fixed_parameter 标记的对象是固定标识，按原样保留。
+只返回 JSON {"reviewed":true,"issues":[{"shape_id":整数或null,"kind":"clipping|overlap|crowded|inconsistent_size|other","reason":"简短中文问题描述"}],"adjustments":[{"shape_id":整数,"font_size":18,"width":200,"height":60,"restore_source_spacing":true,"reason":"简短中文判断依据"}]}。不要给出新的左上角坐标或移动任何对象。
 若无法读取两张图像，必须返回 {"reviewed":false,"issues":[]}，不得声称通过。'''
 
 
@@ -58,18 +60,24 @@ def action_changes(action,obj):
     if not fonts or not all(_number(v) for v in values):return True
     w,h,size=values
     return (abs(size-max(fonts))>.25
+            or action.get('restore_source_spacing') is True and obj.get('source_spacing_differs')
             or w>box[2]+.25 or h>box[3]+.25 or action.get('wrap',obj.get('wrap'))!=obj.get('wrap'))
 
 
 def _keep_improved_pages(best,candidate,parts):
     """Text-only slide repairs are independent; reject a worse page locally."""
-    from zipfile import ZipFile
     next_file=best.with_name('best-next.pptx')
     with ZipFile(best) as original,ZipFile(candidate) as revised,ZipFile(next_file,'w') as output:
         output.comment=original.comment
         for info in original.infolist():
             output.writestr(info,revised.read(info.filename) if info.filename in parts else original.read(info.filename))
     os.replace(next_file,best)
+
+
+def _changed_slides(before, after, document):
+    with ZipFile(before) as old, ZipFile(after) as new:
+        parts = [str(slide.part.partname).lstrip('/') for slide in document.slides]
+        return [number for number, part in enumerate(parts, 1) if old.read(part) != new.read(part)]
 
 
 def _cancel(cancel):
@@ -115,7 +123,9 @@ def _run(args, folder, cancel, timeout=180, progress=None):
         errors.close()
 
 
-def render_pages(path, folder, cancel=None, progress=None, *, native_only=False, page=None):
+def render_pages(path, folder, cancel=None, progress=None, *, native_only=False, page=None, pages=None):
+    if pages is not None and (page is not None or not pages or any(type(n) is not int or n<1 for n in pages)):
+        raise ValueError('需要渲染的幻灯片页码无效。')
     folder=Path(folder).resolve();folder.mkdir(parents=True,exist_ok=True)
     snapshot=folder/'document.pptx';shutil.copyfile(path,snapshot)
     while not RENDER_LOCK.acquire(timeout=.2):_cancel(cancel)
@@ -125,6 +135,7 @@ def render_pages(path, folder, cancel=None, progress=None, *, native_only=False,
             args=['powershell.exe','-NoProfile','-NonInteractive','-STA','-ExecutionPolicy','Bypass','-File',
                   Path(__file__).with_name('pptx_render.ps1'),'-InputFile',snapshot,'-OutputFolder',folder]
             if page is not None:args+=['-Page',page]
+            if pages is not None:args+=['-SelectedPages',','.join(map(str,pages))]
             _run(args,folder,cancel,**({'progress':progress} if progress else {}))
         except RuntimeError:
             if native_only:raise
@@ -133,14 +144,15 @@ def render_pages(path, folder, cancel=None, progress=None, *, native_only=False,
             from lxml import html
             executable=os.environ.get('STAR_ELECTRON_EXECUTABLE');app=os.environ.get('STAR_ELECTRON_APP')
             if not executable or not app:raise RuntimeError('Page renderer unavailable')
-            from zipfile import ZipFile
             from lxml import etree
             with ZipFile(snapshot) as archive:
                 count=len(etree.fromstring(archive.read('ppt/presentation.xml')).findall('.//{http://schemas.openxmlformats.org/presentationml/2006/main}sldId'))
-            pages=[]
+            numbers=pages if pages is not None else [page] if page is not None else range(1,count+1)
+            if any(not 1<=number<=count for number in numbers):raise RuntimeError('Invalid page')
+            rendered=[]
             # Bound the inlined image document per page rather than rejecting a
             # normal image-heavy deck whose combined HTML exceeds 64 MiB.
-            for number in range(1,count+1):
+            for done,number in enumerate(numbers,1):
                 _cancel(cancel)
                 part=folder/f'part-{number}';part.mkdir()
                 raw=part/'raw.html';safe=part/'page.html'
@@ -154,10 +166,10 @@ def render_pages(path, folder, cancel=None, progress=None, *, native_only=False,
                 if len(piece.get('pages',[]))!=1:raise RuntimeError('Page range rendering unavailable')
                 image=part/piece['pages'][0]['file']
                 name=f'page-{number}.png';shutil.copyfile(image,folder/name)
-                pages.append({'file':name,'shapes':[]})
-                if progress:progress(number,count)
+                rendered.append({'file':name,'shapes':[]})
+                if progress:progress(done,len(numbers))
                 shutil.rmtree(part)
-            (folder/'manifest.json').write_text(json.dumps({'pages':pages,'native':False}),encoding='utf-8')
+            (folder/'manifest.json').write_text(json.dumps({'pages':rendered,'native':False,'total':count}),encoding='utf-8')
         manifest=json.loads((folder/'manifest.json').read_text(encoding='utf-8'))
         pages=manifest.get('pages')
         if not isinstance(pages,list) or not pages:raise RuntimeError('No page images')
@@ -172,7 +184,9 @@ def render_pages(path, folder, cancel=None, progress=None, *, native_only=False,
 
 
 def _objects(document,snapshots=None):
+    from .parameter_notation import is_pptx_field
     from .replacer.pptx_readability import locked_axes
+    from .replacer.pptx_layout import _paragraph_data
     pages=[]
     translated_pages={v['page'] for v in (snapshots or {}).values() if any(
         contains_chinese(''.join(r.text for r,_ in pieces)) for _,pieces,*_ in v.get('data',[]))}
@@ -181,14 +195,17 @@ def _objects(document,snapshots=None):
         for key,shape,transform in walk_shapes(slide.shapes,f'slide{number}'):
             x,y,w,h=bounds(shape,transform)
             text=shape.text if has_text_frame(shape) else '\n'.join(cell.text for row in shape.table.rows for cell in row.cells if not cell.is_spanned) if shape.has_table else ''
-            fonts=[];fixed_width=fixed_height=False
+            fonts=[];current_data=[];fixed_width=fixed_height=False
             if has_text_frame(shape) and text.strip():
-                from .replacer.pptx_layout import _paragraph_data
-                fonts=sorted({round(st[1],2) for _,pieces,*_ in _paragraph_data(shape.text_frame,shape,slide,document) for r,st in pieces if r.text.strip()})
+                current_data=_paragraph_data(shape.text_frame,shape,slide,document)
+                fonts=sorted({round(st[1],2) for _,pieces,*_ in current_data for r,st in pieces if r.text.strip()})
                 fixed_width,fixed_height=locked_axes(shape,slide,document)
             original=(snapshots or {}).get(key,{})
-            source_fonts=sorted({round(st[1],2) for _,pieces,*_ in original.get('data',[]) for r,st in pieces if r.text.strip()})
-            original_text='\n'.join(''.join(r.text for r,_ in pieces) for _,pieces,*_ in original.get('data',[]))
+            source_data=original.get('data',[])
+            source_fonts=sorted({round(st[1],2) for _,pieces,*_ in source_data for r,st in pieces if r.text.strip()})
+            original_text='\n'.join(''.join(r.text for r,_ in pieces) for _,pieces,*_ in source_data)
+            labels=[line for line in original_text.splitlines() if line.strip()]
+            fixed_parameter=bool(labels) and all(is_pptx_field(line) for line in labels)
             source_box=original.get('rect')
             unchanged=(number in translated_pages and not contains_chinese(original_text)
                 and has_text_frame(shape) and shape.text.strip()==original_text.strip()
@@ -196,6 +213,10 @@ def _objects(document,snapshots=None):
             values.append({'shape_id':shape.shape_id,'locator':key,'box':[round(v/12700,1) for v in (x,y,w,h)],
                            'kind':'text' if has_text_frame(shape) and text.strip() else 'table' if shape.has_table else 'chart' if shape.has_chart else 'picture' if shape.shape_type==13 else 'decoration',
                            'font_sizes':fonts,'source_font_sizes':source_fonts,'unchanged_source':unchanged,
+                           'source_box':[round(v/12700,1) for v in source_box] if source_box is not None else None,
+                           'fixed_parameter':fixed_parameter,
+                           'source_spacing_differs':len(source_data)==len(current_data) and
+                               any(before[5]!=after[5] for before,after in zip(source_data,current_data)),
                            'fixed_width':fixed_width,'fixed_height':fixed_height,
                            'wrap':shape.text_frame.word_wrap is not False if has_text_frame(shape) else None,
                            'text':text[:400]})
@@ -203,12 +224,40 @@ def _objects(document,snapshots=None):
     return pages
 
 
+def _protected(obj):
+    return obj.get('fixed_parameter') or (obj.get('unchanged_source') and max(obj.get('source_font_sizes') or [0])>=24)
+
+
+def _native_ink(shape):
+    # The COM range includes blank paragraphs. Use visible ink when checking
+    # overlap or clipping so authored whitespace does not trigger shrinking.
+    paragraphs=shape.get('paragraphs')
+    if not paragraphs:return shape
+    x=min(p['bound_x'] for p in paragraphs)
+    y=min(p['bound_y'] for p in paragraphs)
+    return {**shape,'bound_x':x,'bound_y':y,
+            'bound_width':max(p['bound_x']+p['bound_width'] for p in paragraphs)-x,
+            'bound_height':max(p['bound_y']+p['bound_height'] for p in paragraphs)-y}
+
+
+def _page_inventory(objects,original,current):
+    def paragraphs(page):
+        return {shape['id']:[{'index':p['index'],
+                            'box':[round(p[key],1) for key in ('bound_x','bound_y','bound_width','bound_height')]}
+                            for p in shape['paragraphs']]
+                for shape in page.get('shapes',[]) if shape.get('paragraphs')}
+    source,output=paragraphs(original),paragraphs(current)
+    return [{**obj,'source_paragraphs':source[obj['shape_id']],'current_paragraphs':output[obj['shape_id']]}
+            if obj['shape_id'] in source and obj['shape_id'] in output else obj for obj in objects]
+
+
 def _native_issues(source,output,number,objects):
-    originals={s['id']:s for s in source.get('shapes',[])}
+    originals={s['id']:_native_ink(s) for s in source.get('shapes',[])}
     keys={o['shape_id']:o['locator'] for o in objects}
-    backgrounds={o['shape_id'] for o in objects if o.get('unchanged_source') and max(o.get('source_font_sizes') or [0])>=36}
+    backgrounds={o['shape_id'] for o in objects if _protected(o) and max(o.get('source_font_sizes') or [0])>=36}
     issues=[]
-    for s in output.get('shapes',[]):
+    text_shapes=[_native_ink(s) for s in output.get('shapes',[])]
+    for s in text_shapes:
         old=originals.get(s['id'])
         if not old or s['width']<=1 or s['height']<=1:continue
         def excess(v):
@@ -219,7 +268,6 @@ def _native_issues(source,output,number,objects):
             if key and 'row' in s and 'col' in s:key+=f"/table/{s['row']}/{s['col']}/"
             issues.append({'slide':number,'text':f"文本框 {s['id']}",'locator':key,
                            'kind':'clipping','extent':round(excess(s),2),'reason':'该处文字超出原有空间。'})
-    text_shapes=output.get('shapes',[])
     def intersection(a,b):
         return (min(a['bound_x']+a['bound_width'],b['bound_x']+b['bound_width'])-max(a['bound_x'],b['bound_x']),
                 min(a['bound_y']+a['bound_height'],b['bound_y']+b['bound_height'])-max(a['bound_y'],b['bound_y']))
@@ -245,7 +293,7 @@ def _native_issues(source,output,number,objects):
 
 
 def review_pptx(source,output,document,changed,snapshots,client,cancel=None,reference=None,workers=1,progress=None,audit=None,target_language='en'):
-    """Review every page, apply one safe cohort step, rerender affected pages once.
+    """Review every page once, then verify only the pages affected by each repair.
 
     Missing rendering/vision is incomplete, never a successful check. Temporary
     images disappear on success, failure or cancellation and are never published.
@@ -262,6 +310,11 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
     with tempfile.TemporaryDirectory(prefix='star-layout-private-') as tmp:
         folder=Path(tmp)
         try:
+            source_layout=snapshots
+            if reference and Path(reference).resolve()!=Path(source).resolve():
+                from pptx import Presentation
+                from .replacer.pptx_layout import capture_layout
+                source_layout=capture_layout(Presentation(reference),[])
             if Path(source).resolve()==Path(output).resolve():
                 baseline=folder/'baseline.pptx';shutil.copyfile(source,baseline);source=baseline
             notify('正在渲染原稿页面',stage='format_source')
@@ -272,7 +325,7 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
                 return [pending],adjustments
             audit.update(pages=len(current['pages']),renderer='powerpoint' if original.get('native') and current.get('native') else 'officecli')
             native_rendering=bool(original.get('native') and current.get('native'))
-            objects=_objects(document,snapshots);readability_feedback=[]
+            objects=_objects(document,source_layout);readability_feedback=[]
             native_seen,image_seen,incomplete_pages=set(),set(),set()
             vision_unavailable=threading.Event()
             inspection=0
@@ -280,7 +333,8 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
                 nonlocal inspection
                 stage='format_model_'+str(min(inspection,2));inspection+=1
                 numbers=list(numbers)
-                notify('正在逐页检查版式',0,len(numbers),stage=stage)
+                message='正在逐页检查版式' if inspection==1 else '正在复核调整的页面或修正调整方案'
+                notify(message,0,len(numbers),stage=stage)
                 def inspect_page(number):
                     issues=[]
                     _cancel(cancel)
@@ -292,7 +346,8 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
                     if not callable(getattr(client,'chat_images_json',None)):
                         vision_unavailable.set();return issues
                     try:
-                        prompt=f'第 {number} 页；页面宽高为 {document.slide_width/12700:g} × {document.slide_height/12700:g} 点，所有坐标与尺寸单位为点。译文对象清单：\n'+json.dumps(objects[number-1],ensure_ascii=False)+'\n本机对先前建议的测量反馈（请修正方案）：'+json.dumps([v for v in readability_feedback if v['slide']==number],ensure_ascii=False)
+                        inventory=_page_inventory(objects[number-1],first,second)
+                        prompt=f'第 {number} 页；页面宽高为 {document.slide_width/12700:g} × {document.slide_height/12700:g} 点，所有坐标与尺寸单位为点。译文对象清单：\n'+json.dumps(inventory,ensure_ascii=False)+'\n本机对先前建议的测量反馈（请修正方案）：'+json.dumps([v for v in readability_feedback if v['slide']==number],ensure_ascii=False)
                         system=review_system(target_language)
                         for attempt in range(2):
                             try:
@@ -318,7 +373,7 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
                     incomplete_pages.discard(number)
                     image_seen.add(number);audit['image_pages']=len(image_seen)
                     keys={v['shape_id']:v['locator'] for v in objects[number-1]}
-                    protected={v['shape_id'] for v in objects[number-1] if v.get('unchanged_source') and max(v.get('source_font_sizes') or [0])>=24}
+                    protected={v['shape_id'] for v in objects[number-1] if _protected(v)}
                     for item in result['issues']:
                         sid=item.get('shape_id')
                         if sid in protected:continue
@@ -343,11 +398,14 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
                 with ThreadPoolExecutor(max_workers=max(1,min(3,workers)),thread_name_prefix='star-layout') as pool:
                     # Probe one page first, so a text-only model does not receive
                     # one doomed image request per page. Native bounds still run.
-                    if numbers:
-                        issues.extend(inspect_page(numbers[0]));notify('正在逐页检查版式',1,len(numbers),stage=stage)
-                    for done,page_issues in enumerate(pool.map(inspect_page,numbers[1:]),2):
+                    if numbers and inspection==1:
+                        issues.extend(inspect_page(numbers[0]));notify(message,1,len(numbers),stage=stage)
+                        numbers_to_check=numbers[1:]
+                    else:
+                        numbers_to_check=numbers
+                    for done,page_issues in enumerate(pool.map(inspect_page,numbers_to_check),len(numbers)-len(numbers_to_check)+1):
                         issues.extend(page_issues)
-                        notify('正在逐页检查版式',done,len(numbers),stage=stage)
+                        notify(message,done,len(numbers),stage=stage)
                 return issues
             issues=inspect(current,range(1,len(document.slides)+1))
             best=folder/'best.pptx';shutil.copyfile(output,best)
@@ -356,7 +414,7 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
                 10+min(100,max(0,float(v.get('font_size',0))/v['current_font_size']-1)*10) for v in values)
             for attempt in range(1,3):
                 growing={i['locator'] for i in issues if i.get('kind')=='readability'}
-                protected={v['locator'] for page in objects for v in page if v.get('unchanged_source') and max(v.get('source_font_sizes') or [0])>=24}
+                protected={v['locator'] for page in objects for v in page if _protected(v)}
                 constraints={i['locator']:True for i in issues if i.get('locator') and i['locator'] not in protected and i.get('locator') not in growing and i.get('kind') in {'clipping','overlap','crowded'}}
                 for key in list(constraints):
                     for frame in snapshots or {}:
@@ -366,24 +424,37 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
                 from .replacer.pptx_readability import apply_actions
                 if any(i.get('kind')=='readability' for i in issues):notify('正在根据整页图像调整字号与文字区域')
                 rejected=[]
-                growth=apply_actions(document,issues,changed,current['pages'],feedback=rejected)
+                growth=apply_actions(document,issues,changed,current['pages'],feedback=rejected,source_layout=source_layout)
                 readability_feedback[:]=rejected
-                if not constraints and not growth:
+                affected=[]
+                if constraints or growth:
+                    candidate=folder/f'candidate-{attempt}.pptx'
+                    save_office(source,document,candidate,changed)
+                    affected=_changed_slides(output,candidate,document)
+                if not affected:
                     if rejected and attempt<2:
                         notify('字号调整方案正在结合实际测量自动修正')
-                        issues=inspect(current,sorted({i['slide'] for i in rejected}));continue
+                        requested={i['slide'] for i in rejected}
+                        objects=_objects(document,source_layout)
+                        issues=[i for i in issues if i['slide'] not in requested]+inspect(current,sorted(requested))
+                        continue
                     break
-                fixes+=growth
-                adjustments.extend(fixes)
-                save_office(source,document,output,changed)
-                notify('正在重新渲染并检查调整后的页面',stage='format_rerender')
-                revised=render_pages(output,folder/f'output-{attempt}',cancel,**({'progress':lambda n,t:notify('正在重新渲染调整后的页面',n,t,stage='format_rerender')} if progress else {}))
+                adjustments.extend(i for i in [*fixes,*growth] if i['slide'] in affected)
+                shutil.copyfile(candidate,output)
+                notify('正在重新渲染有变化的页面',0,len(affected),stage='format_rerender')
+                revised=render_pages(output,folder/f'output-{attempt}',cancel,pages=affected,
+                    **({'progress':lambda n,t:notify('正在重新渲染有变化的页面',n,t,stage='format_rerender')} if progress else {}))
                 native_rendering=native_rendering and bool(revised.get('native'))
                 if not native_rendering:audit['renderer']='officecli'
-                if len(revised['pages'])!=len(document.slides):return [*issues,pending],adjustments
-                affected={i['slide'] for i in issues if i.get('locator') in constraints}|{i['slide'] for i in growth}
-                objects=_objects(document,snapshots)
-                issues=[i for i in issues if i['slide'] not in affected]+inspect(revised,sorted(affected))
+                if len(revised['pages'])!=len(affected):raise RuntimeError('Rendered page count differs from changed slides')
+                revised_pages=list(current['pages'])
+                for number,page in zip(affected,revised['pages']):
+                    revised_pages[number-1]=page
+                revised['pages']=revised_pages
+                objects=_objects(document,source_layout)
+                followup=set(affected)
+                if attempt<2:followup.update(i['slide'] for i in rejected)
+                issues=[i for i in issues if i['slide'] not in followup]+inspect(revised,sorted(followup))
                 current=revised
                 improved={page for page in affected if score([i for i in issues if i['slide']==page])<score([i for i in best_issues if i['slide']==page])}
                 if improved:

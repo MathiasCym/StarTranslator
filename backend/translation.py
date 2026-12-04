@@ -542,9 +542,11 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
     # paragraphs stay visibly marked in the report; never invent their English.
     # Original English parameter cells also need consistent typography; they are
     # intentionally not sent through the Chinese-to-English model pipeline.
+    from .parameter_notation import is_pptx_field
     for seg in segments:
         paragraph=by_locator.get(seg.locator)
         if not seg.editable or paragraph is None: continue
+        if is_pptx and is_pptx_field(paragraph.text): continue
         spans=depth_replacements(paragraph.text,seg,segments)
         if spans:
             replace_spans(text_runs(paragraph),spans)

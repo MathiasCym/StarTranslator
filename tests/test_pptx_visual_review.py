@@ -34,14 +34,15 @@ class VisualTests(unittest.TestCase):
                 run=shape.text_frame.paragraphs[0].runs[0];run.font.name='Arial';run.font.size=Pt(24)
         source=self.folder/'source.pptx';deck.save(source)
         return deck,source
-    def renderer(self,path,folder,cancel=None):
+    def renderer(self,path,folder,cancel=None,progress=None,*,pages=None):
         folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
         from PIL import Image
-        pages=[]
-        for i in range(len(Presentation(path).slides)):
-            png=folder/f'page-{i+1}.png';Image.new('RGB',(128,72),'white').save(png)
-            pages.append({'image':png,'file':png.name,'shapes':[]})
-        return {'pages':pages,'native':True}
+        numbers=pages if pages is not None else range(1,len(Presentation(path).slides)+1)
+        rendered=[]
+        for number in numbers:
+            png=folder/f'page-{number}.png';Image.new('RGB',(128,72),'white').save(png)
+            rendered.append({'image':png,'file':png.name,'shapes':[]})
+        return {'pages':rendered,'native':True}
 
     def test_compatible_images_do_not_claim_native_layout_verified(self):
         deck,source=self.deck(1);out=self.folder/'out.pptx';save_office(source,deck,out,[]);audit={}
@@ -280,13 +281,33 @@ class VisualTests(unittest.TestCase):
                       {'reviewed':True,'issues':[]},{'reviewed':True,'issues':[]}]);calls=[]
         class Vision:
             def chat_images_json(_,prompt,images,**kwargs):calls.append(prompt);return next(answers)
-        with patch.object(visual,'render_pages',side_effect=self.renderer):
+        with patch.object(visual,'render_pages',side_effect=self.renderer) as renderer:
             issues,fixes=visual.review_pptx(source,out,deck,changed,snapshot,Vision())
         self.assertFalse(issues);self.assertEqual(len(calls),3);self.assertIn('第 1 页',calls[-1])
+        self.assertEqual([call.kwargs.get('pages') for call in renderer.call_args_list],[None,None,[1]])
         self.assertEqual(deck.slides[0].shapes[0].text,text)
         self.assertEqual(deck.slides[0].shapes[0].text_frame.paragraphs[0].runs[0].font.size.pt,22)
         self.assertEqual(deck.slides[0].shapes[1].text_frame.paragraphs[0].runs[0].font.size.pt,22)
         self.assertTrue(fixes)
+
+    def test_model_report_without_a_file_change_does_not_trigger_recheck(self):
+        deck,source=self.deck(2);out=self.folder/'unchanged.pptx'
+        save_office(source,deck,out,[])
+        original=out.read_bytes()
+        calls=[]
+        class Vision:
+            def chat_images_json(_,prompt,**kwargs):
+                calls.append(prompt)
+                sid=deck.slides[0].shapes[0].shape_id
+                return {'reviewed':True,'issues':[{'shape_id':sid,'kind':'clipping','reason':'版式提示'}]
+                        if prompt.startswith('第 1 页') else []}
+        with patch.object(visual,'fit_document',return_value=([],[])),patch.object(visual,'render_pages',side_effect=self.renderer) as renderer:
+            issues,fixes=visual.review_pptx(source,out,deck,[],capture_layout(deck,[]),Vision())
+        self.assertEqual(len(calls),2)
+        self.assertEqual(renderer.call_count,2)
+        self.assertEqual(out.read_bytes(),original)
+        self.assertEqual([i['kind'] for i in issues],['clipping'])
+        self.assertFalse(fixes)
     def test_unavailable_or_invalid_image_review_cannot_claim_success(self):
         deck,source=self.deck();out=self.folder/'out.pptx';save_office(source,deck,out,[])
         class Vision:
@@ -367,6 +388,42 @@ class VisualTests(unittest.TestCase):
         self.assertFalse(issues)
         result=Presentation(out);self.assertEqual(result.slides[0].shapes[2].text_frame.paragraphs[0].runs[0].font.size,Pt(72))
         self.assertEqual(result.slides[0].shapes[1].text_frame.paragraphs[0].runs[0].font.size,Pt(18))
+
+    def test_final_review_restores_source_spacing_using_the_original_not_the_draft(self):
+        deck,source=self.deck(1);slide=deck.slides[0]
+        shape=slide.shapes.add_textbox(Inches(4),Inches(2),Inches(5),Inches(3))
+        shape.text='甲条\n\n乙条\n\n丙条'
+        for paragraph in shape.text_frame.paragraphs:
+            paragraph.line_spacing=1.5
+            for run in paragraph.runs:run.font.size=Pt(14)
+        positions=shape.left,shape.top
+        deck.save(source)
+        for i,paragraph in enumerate(shape.text_frame.paragraphs):
+            paragraph.line_spacing=1
+            if i%2==0:
+                paragraph.runs[0].text='항목'
+                paragraph.runs[0].font.size=Pt(12)
+        draft=self.folder/'draft.pptx';deck.save(draft)
+        out=self.folder/'final.pptx';save_office(draft,deck,out,[])
+        draft_layout=capture_layout(deck,[])
+        calls=[]
+        class Vision:
+            def chat_images_json(_,prompt,**kwargs):
+                inventory=json.JSONDecoder().raw_decode(prompt.split('译文对象清单：\n')[1])[0]
+                info=next(item for item in inventory if item['shape_id']==shape.shape_id)
+                calls.append(info)
+                return {'reviewed':True,'issues':[],'adjustments':[
+                    dict(shape_id=shape.shape_id,font_size=14,restore_source_spacing=True,reason='恢复原稿三段间距')
+                ] if info['source_spacing_differs'] else []}
+        with patch.object(visual,'render_pages',side_effect=self.renderer):
+            issues,fixes=visual.review_pptx(draft,out,deck,[],draft_layout,Vision(),reference=source,target_language='ko')
+        self.assertFalse(issues);self.assertEqual(len(fixes),1)
+        self.assertEqual(calls[0]['source_font_sizes'],[14]);self.assertEqual(calls[0]['font_sizes'],[12])
+        self.assertFalse(calls[1]['source_spacing_differs'])
+        result=Presentation(out).slides[0].shapes[-1]
+        self.assertEqual((result.left,result.top),positions)
+        self.assertEqual([p.line_spacing for p in result.text_frame.paragraphs],[1.5]*5)
+        self.assertEqual([p.runs[0].font.size for p in result.text_frame.paragraphs if p.text],[Pt(14)]*3)
 
     def test_existing_watermark_overlap_is_not_a_new_text_collision(self):
         a=dict(id=1,x=0,y=0,width=200,height=100,bound_x=0,bound_y=0,bound_width=150,bound_height=80)

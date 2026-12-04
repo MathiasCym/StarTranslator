@@ -1,6 +1,6 @@
 {
   "name": "startranslator",
-  "version": "2.5.2",
+  "version": "2.5.3",
   "description": "星译官 —— 中英技术文档翻译与审校工作台",
   "author": {
     "name": "MathiasCym"
@@ -56,6 +56,10 @@
       {
         "from": "vendor/officecli",
         "to": "officecli"
+      },
+      {
+        "from": "vendor/offline-translation",
+        "to": "offline-translation"
       },
       {
         "from": "python-runtime",

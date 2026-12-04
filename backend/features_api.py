@@ -25,6 +25,25 @@ def document_languages():
     return jsonify(metadata())
 
 
+@api.get('/api/offline/languages')
+def offline_languages():
+    from .offline_packs import status
+    return jsonify(status())
+
+
+@api.post('/api/offline/languages')
+def install_offline_language():
+    from .offline_packs import install
+    origin = request.headers.get('Origin')
+    if origin and origin != request.host_url.rstrip('/'):
+        return jsonify(error='请在星译官桌面的翻译界面安装语言包。'), 403
+    data = request.get_json(silent=True)
+    code = data.get('code') if isinstance(data, dict) else None
+    if not isinstance(code, str):
+        raise ValueError('请选择一个可选离线语言包。')
+    return jsonify(install(code, archive=data.get('archive')))
+
+
 @api.before_request
 def protect_team_api():
     if request.path.startswith('/api/team/'):

@@ -1,0 +1,14 @@
+{
+  "2.5.3": [
+    {
+      "name": "StarTranslator-ja-offline.zip",
+      "size": 508381180,
+      "sha256": "d1d3726786b136e0ac0f3f9c2d6a952821cd67ce3171c8f2defc4b2e0419f4cc"
+    },
+    {
+      "name": "StarTranslator-ko-offline.zip",
+      "size": 384360882,
+      "sha256": "88a89ce2317632bdfe556d04c7e4fb8754f2830d4dda0ba43f0d4f2f4e24dd8e"
+    }
+  ]
+}

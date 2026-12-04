@@ -263,6 +263,8 @@ def start(data):
     from . import workflow
     from . import text_languages
     src, dst, direction = text_languages.pair(data)
+    engine=data.get('translation_engine','configured')
+    if engine not in ('configured','offline'):raise ValueError('请选择有效的翻译引擎。')
     source = data.get('text')
     if not isinstance(source, str) or not source.strip(): raise ValueError('请输入需要翻译的文本。')
     humanize = text_languages.natural_expression(source)
@@ -276,17 +278,22 @@ def start(data):
             previous = workflow.JOBS.get(previous_id)
             if not previous or previous.get('kind') != 'text' or previous['status'] in ('queued', 'running'):
                 raise ValueError('原文本任务不可重试。')
-            if previous.get('_source') != source or previous.get('direction') != direction:
-                raise ValueError('原文或语言已经改变，请重新开始翻译。')
+            if (previous.get('_source') != source or previous.get('direction') != direction
+                    or previous.get('translation_engine','configured')!=engine):
+                raise ValueError('原文、语言或翻译引擎已经改变，请重新开始翻译。')
             blocks = [dict(block) for block in previous['_blocks']]
-    client = LLMClient()  # freeze the existing selected connection
+    packs = None
+    if engine=='offline':
+        from .offline_translation import ready
+        packs=ready(src,dst)
+    client = LLMClient() if packs is None else None
     job = {'id': uuid.uuid4().hex, 'kind': 'text', 'direction': direction, 'status': 'queued',
-           'source_language':src,'target_language':dst,'humanize':humanize,
+           'source_language':src,'target_language':dst,'humanize':humanize,'translation_engine':engine,
            'phase': 'translate', 'done': 0, 'total': sum(bool(b['source'].strip()) and not b.get('protected') for b in blocks),
            'percent': 0, 'message': '正在排队等待文本翻译', 'result': None, 'error': '',
            'cancel': threading.Event(), '_source': source, '_blocks': blocks, 'can_resume': False}
     if previous_id and previous.get('_person_terms') is not None:job['_person_terms']=dict(previous['_person_terms'])
-    client.cancel = job['cancel']
+    if client is not None:client.cancel = job['cancel']
     with workflow.LOCK:
         if task_queue.MAINTENANCE: raise ValueError('正在校验安装文件，请稍后开始任务。')
         if sum(j['status'] in ('queued', 'running') for j in workflow.JOBS.values()) >= task_queue.MAX_ACTIVE:
@@ -296,11 +303,11 @@ def start(data):
             if len(workflow.JOBS) <= task_queue.MAX_RETAINED: break
             if workflow.JOBS[key]['status'] not in ('queued', 'running'):
                 workflow.JOBS.pop(key); workflow.REPORTS.pop(key, None)
-        job['_future'] = task_queue.POOL.submit(run, job, client)
+        job['_future'] = task_queue.POOL.submit(run, job, client, *([packs] if packs is not None else []))
         return workflow.snapshot(job)
 
 
-def run(job, client):
+def run(job, client, packs=None):
     from . import workflow
     def update(**values):
         with workflow.LOCK: job.update(values)
@@ -336,6 +343,22 @@ def run(job, client):
                 with workflow.LOCK:
                     block.update(translation=target,status='complete',method='glossary');block.pop('error',None)
         publish()
+        if packs is not None:
+            from .offline_translation import translate
+            update(message='正在离线翻译')
+            for index in pending:
+                check_cancel(job['cancel'])
+                block=blocks[index]
+                try:
+                    target=translate(block['source'],job['source_language'],job['target_language'],packs,job['cancel'])
+                except ValueError as error:
+                    block.update(status='pending',error=str(error))
+                else:
+                    block.update(translation=target,status='complete',method='offline');block.pop('error',None)
+                publish()
+            complete=all(block['status']=='complete' for block in blocks)
+            update(status='complete' if complete else 'partial',message='离线翻译完成' if complete else '部分段落未完成')
+            return
         if job['direction']=='en-zh' and '_person_terms' not in job:
             from types import SimpleNamespace
             from .reverse_entities import identify

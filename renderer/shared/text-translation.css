@@ -23,6 +23,20 @@
 .text-feedback progress { width:100%; height:8px; margin:0 0 6px; }
 .text-actions { display:flex; gap:10px; flex-wrap:wrap; justify-content:flex-end; margin:0; }
 .text-actions [data-copy] { margin-right:auto; }
+.translation-engine-actions { display:flex; align-items:center; gap:8px; min-width:0; }
+.offline-translation-notice {
+  margin: 0; padding-inline-start: 8px; border-inline-start: 3px solid var(--gold);
+  color: var(--fg2); font-size: 13px; line-height: 1.4;
+}
+.translation-engine-choice { display:inline-flex; min-width:0; gap:2px; margin:0; padding:3px; border:1px solid var(--line); border-radius:9px; background:var(--bg2); }
+.translation-engine-choice label { display:flex; align-items:center; min-height:32px; padding:0 9px; border-radius:6px; color:var(--fg2); font-size:14px; white-space:nowrap; cursor:pointer; }
+.translation-engine-choice:not(:disabled) label:not(:has(input:checked)):hover { background:var(--tint); }
+.translation-engine-choice label:has(input:checked) { color:var(--accent2); background:var(--card); font-weight:650; box-shadow:inset 0 -2px var(--gold); }
+.translation-engine-choice label:has(input:focus-visible) { outline:2px solid var(--accent2); outline-offset:1px; z-index:1; }
+.translation-engine-choice:disabled label { opacity:.6; cursor:default; }
+.translation-engine-actions .engine-packs { flex:none; min-height:36px; padding:0 8px; border:0; border-radius:6px; color:var(--accent2); background:transparent; font:inherit; font-size:14px; white-space:nowrap; cursor:pointer; }
+.translation-engine-actions .engine-packs:hover { background:var(--tint); }
+.translation-engine-actions .engine-packs:focus-visible { outline:2px solid var(--accent2); outline-offset:2px; }
 body.text-view > main { display:flex; flex-direction:column; overflow:hidden; }
 body.text-view > main[data-page=documents] > :not(.workspace-heading):not(.workspace-tabs):not(#textWorkspace) { display:none !important; }
 body.shared-text-view > main { display:flex; flex-direction:column; height:calc(100dvh - 90px); min-height:560px; }

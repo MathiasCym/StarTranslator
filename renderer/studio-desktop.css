@@ -120,7 +120,8 @@ body > main { grid-area: content; padding: 0 var(--gutter) var(--gutter); min-wi
   background: radial-gradient(circle at 29px 50%, white 0 7px, transparent 7.8px), var(--accent2);
 }
 .task-flags { display: grid; gap: 3px; }
-.task-start { display: flex; flex-direction: column-reverse; width: 100%; padding-top: 8px; margin-top: auto; gap: 8px; }
+.task-start { display: flex; flex-direction: column; width: 100%; padding-top: 8px; margin-top: auto; gap: 8px; }
+.task-start .translation-engine-actions { justify-content: space-between; }
 .task-start .btn { min-height: 42px; }
 
 @media (min-width: 920px) and (min-height: 540px) {
@@ -213,8 +214,6 @@ body > main { grid-area: content; padding: 0 var(--gutter) var(--gutter); min-wi
 }
 .task-fields > * { flex: none; }
 .task-start { padding-top: 10px; flex: none; position: relative; z-index: 1; }
-#runCombined { border-color: #9bb2e6; color: var(--accent2); }
-#runCombined:disabled { border-color: var(--line); color: #637491; }
 :root[data-surface=desktop] :is(.term-card-en, .term-card-tags, .form-label, .lexicon-section-head) { color: var(--fg2); }
 :root[data-surface=desktop] :is(.lexicon-views, .lexicon-import-report, .gridwrap, .lexicon-page table.grid th,
   .lexicon-page table.grid .grid-zh, .lexicon-page table.grid .grid-actions) {
@@ -425,6 +424,23 @@ body > main { grid-area: content; padding: 0 var(--gutter) var(--gutter); min-wi
 .model-page .model-editor { flex: 1; padding: 6px 12px; background: var(--card); border-radius: var(--radius); }
 .model-page .model-section { padding: 12px 5px; }
 .model-section + .model-section { border-top: 1px solid var(--line); }
+dialog.offline-language-dialog { width: min(528px, calc(100% - 32px)); padding: 26px; }
+.offline-language-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 18px; }
+.offline-language-heading h3 { border-inline-start: 4px solid var(--gold); padding-inline-start: 10px; font-size: 22px; }
+.offline-language-groups:not(:empty) { display: grid; gap: 18px; }
+.offline-language-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 13px 14px; }
+.offline-language-info { display: grid; gap: 4px; }
+.offline-language-info span { font-size: 13px; color: var(--fg2); }
+.offline-language-row .btn { flex: none; min-width: 72px; }
+.offline-language-installed { flex: none; color: var(--accent2); font-size: 13px; font-weight: 650; }
+.offline-language-optional h4 { margin: 0 0 8px; font-size: 15px; }
+.offline-language-optional ul { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.offline-language-optional .offline-language-bundled { background: var(--tint); }
+.offline-language-download:not([hidden]) { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 10px; }
+.offline-language-download progress { width: 100%; height: 9px; accent-color: var(--accent2); }
+.offline-language-download span { min-width: 4ch; text-align: right; color: var(--fg2); font-size: 13px; font-variant-numeric: tabular-nums; }
+#offlineLanguageStatus:empty { display: none; }
+.offline-language-row + .offline-language-row { border-top: 1px solid var(--line); }
 .model-page .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 16px; }
 .model-page .form-grid .form-label { margin: 4px 0; font-size: 14px; }
 .model-page .form-label :is(input, select) { min-height: 38px; padding-block: 6px; margin-top: 4px; }

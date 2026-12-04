@@ -4,13 +4,19 @@
   const labels={zh:'中文术语',en:'标准英文',translation:'标准译法',variants:'正确别名',machine_variants:'机翻候选',wrong_variants:'已确认错译',note:'备注',source:'参考来源',priority:'规范标记',category:'分类',entry:'完整词条'}
   const display=value=>value===null||value===undefined?'已删除':Array.isArray(value)?value.map(item=>typeof item==='object'?item.zh+' → '+(item.deleted?'已删除':item.translation??item.en): item).join('\n'):String(value)
   const teamEndpoint=section=>'/api/team/'+section+'?language=all'
+  const teamConflictInputs=()=>$('teamConflicts').querySelectorAll('input[data-conflict]')
   function teamStatus(message,error=false){$('teamStatus').textContent=message;$('teamStatus').classList.toggle('error',error)}
   function teamButtons(){
     for(const id of ['teamPull','teamHistory','teamSaveToken','teamClearToken','teamGetToken','closeTeamSync'])$(id).disabled=teamBusy
     $('teamToken').disabled=$('teamMessage').disabled=teamBusy
     $('teamPush').disabled=teamBusy
-    $('teamApply').disabled=teamBusy||!!$('teamConflicts').querySelector('select option[value=""]:checked')
-    $('teamConflicts').querySelectorAll('select').forEach(select=>select.disabled=teamBusy)
+    const total=plan?.conflicts.length||0,inputs=teamConflictInputs()
+    const selected=[...inputs].filter(input=>input.checked).length
+    $('teamConflictActions').hidden=!total
+    $('teamConflictCount').textContent=total?'已选择 '+selected+' / '+total+' 项':''
+    $('teamApply').disabled=teamBusy||selected<total
+    $('teamKeepAllLocal').disabled=$('teamUseAllRemote').disabled=teamBusy
+    inputs.forEach(input=>input.disabled=teamBusy)
   }
   function renderConfig(value){
     teamConfig=value;$('teamLastSync').textContent=value.last_sync?'上次同步：'+new Date(value.last_sync).toLocaleString():'尚未同步'
@@ -22,7 +28,22 @@
     if(teamBusy)return;teamBusy=true;teamButtons();teamStatus(message)
     try{await operation()}catch(error){teamStatus(error.message,true)}finally{teamBusy=false;teamButtons()}
   }
-  function resetPreview(){plan=null;$('teamPreview').hidden=$('teamApply').hidden=$('teamMessageLabel').hidden=true;$('teamConflicts').replaceChildren()}
+  function resetPreview(){plan=null;$('teamPreview').hidden=$('teamApply').hidden=$('teamMessageLabel').hidden=$('teamConflictActions').hidden=true;$('teamConflicts').replaceChildren()}
+  function chooseAll(side){
+    if(teamBusy)return
+    teamConflictInputs().forEach(input=>{if(input.value===side)input.checked=true})
+    teamButtons()
+  }
+  $('teamConflicts').addEventListener('change',teamButtons)
+  $('teamKeepAllLocal').onclick=()=>chooseAll('local')
+  $('teamUseAllRemote').onclick=()=>chooseAll('remote')
+  function conflictCard(conflict,index){
+    const title=[conflict.zh,conflict.language_name,labels[conflict.field]||conflict.field].filter(Boolean).map(esc).join(' · ')
+    const options=[['local','保留本机'],['remote','采用团队']]
+    const choices=options.map(([side,label])=>
+      `<div class="community-conflict-side"><p>${esc(display(conflict[side]))}</p><label class="community-conflict-choice"><input type="radio" name="team-conflict-${index}" data-conflict="${esc(conflict.id)}" value="${side}">${label}</label></div>`).join('')
+    return `<fieldset class="community-conflict"><legend>${title}</legend><div class="community-conflict-values">${choices}</div></fieldset>`
+  }
   async function confirmSave(options){
     const dialog=$('teamDialog')
     dialog.close()
@@ -57,17 +78,16 @@
       const counts={added:0,changed:0,deleted:0};plan.changes.forEach(change=>counts[change.kind]++)
       $('teamSummary').textContent=`新增 ${counts.added} 条 · 修改 ${counts.changed} 条 · 删除 ${counts.deleted} 条`
       $('teamChanges').innerHTML=plan.changes.map(change=>`<span>${esc(change.zh)} · ${esc(change.language_name)} · ${esc({added:'新增',changed:'修改',deleted:'删除'}[change.kind])}</span>`).join('')
-      $('teamConflicts').innerHTML=plan.conflicts.map(conflict=>`<article class="community-conflict"><strong>${esc(conflict.zh)} · ${esc(conflict.language_name)} · ${esc(labels[conflict.field]||conflict.field)}</strong><div class="community-conflict-values"><div><span class="hint">本机内容</span><p>${esc(display(conflict.local))}</p></div><div><span class="hint">团队内容</span><p>${esc(display(conflict.remote))}</p></div></div><label>保留内容<select data-conflict="${esc(conflict.id)}"><option value="">请选择</option><option value="local">保留本机内容</option><option value="remote">采用团队内容</option></select></label></article>`).join('')
-      $('teamConflicts').querySelectorAll('select').forEach(select=>select.onchange=teamButtons)
+      $('teamConflicts').innerHTML=plan.conflicts.map(conflictCard).join('')
       $('teamApply').textContent=kind==='push'?'确认提交':'确认同步'
-      teamStatus(plan.conflicts.length?'双方修改了相同内容，请逐项选择后确认。':plan.remote_missing?'暂无团队词库。':'差异已准备好，确认后才会修改词库。')
+      teamStatus(plan.conflicts.length?'有 '+plan.conflicts.length+' 项冲突待选择。':plan.remote_missing?'暂无团队词库。':'差异已准备好，确认后才会修改词库。')
     },'正在获取团队词库与差异…')
   })
   action('teamApply',()=>teamOperation(async()=>{
     if(!plan)throw Error('请先获取差异预览。')
     if(!await lexiconEditor.prepareTeamSync(confirmSave)){teamStatus('');return}
     if(plan.action==='push'&&plan.pending_upload&&!$('teamMessage').value.trim())throw Error('请填写本次维护说明。')
-    const choices=Object.fromEntries([...$('teamConflicts').querySelectorAll('select')].map(select=>[select.dataset.conflict,select.value]))
+    const choices=Object.fromEntries([...teamConflictInputs()].filter(input=>input.checked).map(input=>[input.dataset.conflict,input.value]))
     const result=await callApi('POST','/api/team/apply',{id:plan.id,choices,message:$('teamMessage').value})
     await lexiconEditor.reload();renderConfig(await callApi('GET',teamEndpoint('settings')));resetPreview();$('teamMessage').value=''
     teamStatus((result.committed?'已提交团队词库':'已同步最新内容')+'。'+(result.pending_upload?'本机还保留独立修改，维护者可继续提交。':''))

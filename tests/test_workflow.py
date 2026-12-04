@@ -215,6 +215,34 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(para.text,'Prefix pixel pitch suffix')
         self.assertTrue(para.runs[0].bold); self.assertTrue(para.runs[-1].italic)
 
+    def test_automatic_proofreading_preserves_each_product_reference_and_saves_other_edits(self):
+        source=self.document('products.docx','采用 MX20C + B65C 接收卡。场景一，每个箱体一张 MX20C；场景二，每个箱体放一张 MX20C。刷新率为 60 Hz。')
+        original=Path(source).read_bytes()
+        draft='Use MX20C with a B65C receiving card. Scenario 1: one MX20C per cabinet. Scenario 2: put one MX20C in each cabinet. Refresh rate: 60Hz.'
+        edits=[
+            ('one MX20C per cabinet','one receiving card per cabinet','term'),
+            ('put one MX20C in each cabinet','put one receiving card in each cabinet','term'),
+            ('B65C','B6C','term'),
+            ('MX20C','MX20C receiving card','term'),
+            ('60Hz','60 Hz','format'),
+        ]
+        class Model:
+            def chat_json(self,prompt,**kw):
+                if '【待译原文】' in prompt:return {'translation':draft}
+                if '【待审校段落】' in prompt:
+                    return [{'found':a,'suggested':b,'kind':kind,'reason':'review fixture'} for a,b,kind in edits]
+                return {'reviewed':True,'decisions':[]}
+        job=dict(id='product-reference-protection',kind='translate_review',status='running',cancel=threading.Event())
+        with patch('backend.workflow.store.load_glossary',return_value=Glossary([])), \
+             patch('backend.terminology_review.catalog.effective',return_value={'entries':[]}):
+            workflow.run(job,dict(kind='translate_review',paths=[source],combined_output='final',_client=Model(),workers=1))
+        output,=job['result']['outputs']
+        self.assertTrue(output['auto_exported'],job['result'].get('errors'))
+        self.assertEqual([s.text for s in extract(output['path'])],[draft.replace('60Hz','60 Hz')])
+        self.assertEqual(len(output['unapplied_changes']),4)
+        self.assertTrue(all('产品型号' in edit['reason'] for edit in output['unapplied_changes']))
+        self.assertEqual(Path(source).read_bytes(),original)
+
     def test_reference_pair_is_used_in_model_prompt(self):
         reference=self.document('cn.docx','点间距为2.5毫米。')
         target=self.document('en.docx','The dot spacing is 2.5 mm.')
