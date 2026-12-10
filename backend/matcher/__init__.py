@@ -55,7 +55,8 @@ def _describe_unreviewed(unreviewed):
 
 
 def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
-                   references=None, cancel=None, on_finding=None, workers=3, expect_english=False, checkpoint_origin=None):
+                   references=None, cancel=None, on_finding=None, workers=3, expect_english=False, checkpoint_origin=None,
+                   aligned_sources=None):
     from ..parameter_notation import is_fixed_pptx_parameter
     checked = [s for s in segments if s.source not in ('image','group') and s.text.strip()
                and not is_fixed_pptx_parameter(s)]
@@ -63,7 +64,7 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
     if use_llm:attach(checked)
     findings = check_rules(checked, glossary)
     from ..consistency import check_consistency
-    consistency = check_consistency(checked, glossary, references=references)
+    consistency = check_consistency(checked, glossary, references=references, aligned_sources=aligned_sources)
     rule_count = len(findings)
     findings.extend(consistency)
     consistency_by_segment = {}
@@ -79,6 +80,7 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
         progress(0,len(checked),'术语规则检查完成，正在准备模型复核' if use_llm else '术语规则检查完成')
     if use_llm:
         page_context = DocumentContext(segments)
+        from ..glossary.technical_usage import english_guidance
         client = client or LLMClient()
         from ..checkpoints import open_checkpoint
         from .judge import _clean_hits
@@ -86,9 +88,14 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
         for segment in checked:
             if segment.file_path in checkpoints: continue
             same_file = [s for s in checked if s.file_path==segment.file_path]
+            aligned = []
+            if aligned_sources is not None:
+                aligned = [(s.locator,aligned_sources.get(s.id,'')) for s in same_file]
+            elif references and hasattr(references,'aligned_text'):
+                aligned = [(s.locator,references.aligned_text(s)) for s in same_file]
             identity = {'schema':'format-terminology','source':checkpoint_origin or segment.file_path or segment.file,
                 'segments':[(s.locator,s.text,s.source,s.layout) for s in same_file],
-                'aligned':[(s.locator,references.aligned_text(s)) for s in same_file] if references and hasattr(references,'aligned_text') else []}
+                'aligned':aligned}
             checkpoints[segment.file_path] = open_checkpoint('review',identity,glossary,references,client,reference_path=segment.file_path)
         def cached_review(seg):
             checkpoint = checkpoints[seg.file_path]
@@ -105,6 +112,14 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
         unreviewed = []
         def review_reference(seg, ordinal):
             reference = references.context(seg,ordinal) if references else ''
+            original=(aligned_sources or {}).get(seg.id,'')
+            if original:
+                reference += '\n【已对齐的中文原文】\n' + original
+            elif references and hasattr(references,'aligned_text'):
+                original=references.aligned_text(seg)
+            usage=english_guidance(original,seg.text)
+            if usage:
+                reference += '\n【按词义区分的术语说明】\n'+usage
             reference += '\n' + page_context.prompt(seg)
             advice = consistency_by_segment.get(seg.id, [])
             if advice:
@@ -215,7 +230,7 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
         if not use_llm or (file_judged.get(path, 0) == count and path not in incomplete_files)]
     from ..terminology_review import augment
     return augment(checked,glossary,findings,stats,source_language='zh-CN',target_language='en-US',
-        references=references,client=client,cancel=cancel,workers=workers,
+        references=references,aligned_sources=aligned_sources,client=client,cancel=cancel,workers=workers,
         use_llm=use_llm and stats['model_status'] not in ('unavailable','cancelled'),
         checkpoint_origin=checkpoint_origin,on_finding=on_finding,progress=progress)
 

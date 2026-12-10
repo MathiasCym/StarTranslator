@@ -141,8 +141,8 @@ def status():
     for code, spec in offline_split.SPECS.items():
         ready = shared_ready or (runtime and bool(offline_split.installed(root, code)))
         languages.append({'code': code, 'name': LANGUAGES[code], 'ready': ready,
-                          'directions': '与简体中文、英语双向直译', 'bytes': spec['bytes'], 'local': True,
-                          'needs_archive': not ready and not offline_split.available(code)})
+                          'directions': '与简体中文、英语双向直译', 'bytes': spec['bytes'],
+                          'local': not ready and offline_split.available(code), 'accepts_archive': True})
     return {'chinese_conversion': chinese_conversion, 'languages': languages,
             'download': _progress}
 
@@ -302,8 +302,11 @@ def install(code, archive=None):
         if compact:
             update(0, 'downloading')
             offline_compact.install(local_root(), update, download_file)
-        if standalone:
-            offline_split.install(local_root(), code, update, archive)
+        if standalone and not offline_split.installed(local_root(), code):
+            if archive or offline_split.available(code):
+                offline_split.install(local_root(), code, update, archive)
+            else:
+                offline_split.download_and_install(local_root(), code, update, download_file)
         for pair in pairs:
             if find(*pair):
                 continue
@@ -314,7 +317,7 @@ def install(code, archive=None):
     except HTTPError as error:
         raise ValueError(f'语言包服务器返回 HTTP {error.code}，请稍后重试。') from error
     except (OSError, HTTPException) as error:
-        if standalone:
+        if standalone and (_progress or {}).get('phase') != 'downloading':
             raise ValueError('安装语言包失败，请检查 ZIP 文件是否可读取，以及磁盘空间是否充足。') from error
         raise ValueError('下载语言包失败，请检查网络后重试。') from error
     finally:

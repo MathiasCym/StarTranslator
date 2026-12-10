@@ -2,6 +2,8 @@
 from dataclasses import replace
 from pathlib import Path
 
+from . import comparison, document_languages
+from .consistency import check_consistency
 from .extract import extract
 from .glossary import catalog, store
 from .glossary.loader import Glossary
@@ -10,7 +12,6 @@ from .models import GlossaryEntry
 from .parameter_notation import is_fixed_pptx_parameter
 from .text_integrity import command_literal
 from .translation import check_cancel
-from . import document_languages
 
 
 def target_glossary(glossary, language):
@@ -38,7 +39,7 @@ def review(output, glossary, cancel, progress):
     segments = extract(path)
     if store.fingerprint(path) != before:
         raise ValueError('读取期间译文发生变化，请重试。')
-    _, target = document_languages.pair(output['direction'])
+    source, target = document_languages.pair(output['direction'])
     unfinished = {item['locator'] for item in output.get('review_items', []) if item.get('locator')}
     eligible = [s for s in segments if s.editable and s.locator not in unfinished
                 and not command_literal(s.text) and not is_fixed_pptx_parameter(s)]
@@ -51,6 +52,13 @@ def review(output, glossary, cancel, progress):
         warnings.append(str(error))
         terms = Glossary([])
     findings = check_rules(eligible, terms)
+    consistency = []
+    if (source, target) == ('zh-CN','en-US') and output.get('comparison_id'):
+        sources = comparison.aligned_sources(output['comparison_id'],eligible,path,before)
+        if sources:
+            reviewed = {(f.segment_id,f.found_text.casefold()) for f in findings}
+            consistency = [f for f in check_consistency(eligible,terms,aligned_sources=sources,confirmed_short_only=True)
+                           if (f.segment_id,f.found_text.casefold()) not in reviewed]
     if target != 'en-US':
         # A matched substring in CJK prose may be part of a different term.
         # A complete field can be corrected without guessing a word boundary.
@@ -60,9 +68,9 @@ def review(output, glossary, cancel, progress):
     check_cancel(cancel)
     progress(len(eligible), len(eligible), '离线术语校对完成')
     status = 'partial' if warnings else 'complete'
-    stats = {'segments': len(eligible), 'rule_hits': len(findings), 'warnings': warnings,
+    stats = {'segments': len(eligible), 'rule_hits': len(findings), 'consistency_hits': len(consistency), 'warnings': warnings,
              'model_status': 'not_requested', 'review_processing_status': status, 'target_language': target}
     output.update(auto_reviewed=True, review_status=status, target_language=target)
     output.setdefault('warnings', []).extend({'reason': message, 'text': ''} for message in warnings)
-    return {'local': {'segments': segments, 'hashes': {path: before}, 'findings': findings},
+    return {'local': {'segments': segments, 'hashes': {path: before}, 'findings': findings+consistency},
             'stats': stats, 'output': output}

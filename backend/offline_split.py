@@ -25,6 +25,7 @@ VOCABULARIES = {f'model/{scope}_vocabulary.{extension}'
                 for scope in ('source', 'target', 'shared') for extension in ('json', 'txt')}
 ROUTE_FILES = ROUTE_REQUIRED | VOCABULARIES | {'model/config.json'}
 NOTICES = 'THIRD_PARTY_NOTICES.txt'
+RELEASE = 'https://github.com/MathiasCym/StarTranslator/releases/download/v2.5.3/'
 
 
 def archive_dir():
@@ -94,7 +95,7 @@ def install(root, code, progress, archive_path_override=None):
     root.mkdir(parents=True, exist_ok=True)
     try:
         with path.open('rb') as file:
-            progress(0, 'verifying')
+            progress(size, 'verifying')
             if (os.fstat(file.fileno()).st_size != size
                     or hashlib.file_digest(file, 'sha256').hexdigest() != SPECS[code]['sha256']):
                 raise ValueError('语言包校验失败，请选择对应语种的完整 ZIP 文件。')
@@ -102,6 +103,21 @@ def install(root, code, progress, archive_path_override=None):
             _extract_verified(file, root, code, progress, size)
     except BadZipFile as error:
         raise ValueError('无法读取完整的独立语言包。') from error
+
+
+def download_and_install(root, code, progress, download):
+    spec = SPECS[code]
+    pending = root / '.standalone-download'
+    pending.mkdir(parents=True, exist_ok=True)
+    archive = pending / spec['filename']
+    progress(min(archive.stat().st_size, spec['bytes']) if archive.is_file() else 0, 'downloading')
+    download(archive, RELEASE + spec['filename'] + '?download=1', spec['bytes'], progress, resumable=True)
+    try:
+        install(root, code, progress, archive)
+    except ValueError as error:
+        archive.unlink(missing_ok=True)
+        raise ValueError('下载的语言包校验或解包失败，请重新下载。') from error
+    archive.unlink(missing_ok=True)
 
 
 def _extract_verified(file, root, code, progress, size):

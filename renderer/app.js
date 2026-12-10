@@ -976,7 +976,7 @@ function renderOfflineLanguages(value) {
   const packRows = value.languages.filter(row => !row.default).map(row =>
     `<li class="offline-language-row"><div class="offline-language-info"><strong>${esc(row.name)}</strong><span>${esc(row.directions)} · ${languagePackSize(row.bytes)}</span></div>
       ${row.ready ? '<span class="offline-language-installed">已安装</span>' :
-        `<button type="button" class="btn primary sm" data-offline-install="${esc(row.code)}" data-language-name="${esc(row.name)}"${row.local ? ' data-local' : ''}${row.needs_archive ? ' data-needs-archive' : ''} aria-label="${row.local ? '安装' : '下载并安装'}${esc(row.name)}语言包">${row.needs_archive ? '选择 ZIP' : row.local ? '安装' : '下载'}</button>`}</li>`
+        `<button type="button" class="btn primary sm" data-offline-install="${esc(row.code)}" data-language-name="${esc(row.name)}"${row.local ? ' data-local' : ''}${row.accepts_archive ? ' data-accepts-archive' : ''} aria-label="${row.local ? '安装' : '下载并安装'}${esc(row.name)}语言包">${row.local ? '安装' : '下载并安装'}</button>`}</li>`
   ).join('')
   $('offlineLanguageRows').innerHTML = `${bundled ? `<section class="offline-language-optional" aria-labelledby="bundledLanguagesTitle"><h4 id="bundledLanguagesTitle">内置</h4>
     <ul class="offline-language-bundled">
@@ -986,6 +986,7 @@ function renderOfflineLanguages(value) {
     ${packRows ? `<section class="offline-language-optional" aria-labelledby="optionalLanguagesTitle"><h4 id="optionalLanguagesTitle">可选语言包</h4>
       <ul>${packRows}</ul></section>` : ''}`
   $('offlineLanguageStatus').textContent = ''
+  $('offlineLanguageLocalFallback').hidden = true
 }
 let offlineInstallBusy=false, offlinePacksLoading=false
 async function openLanguagePacks() {
@@ -1004,14 +1005,21 @@ action('openDocumentLanguagePacks', openLanguagePacks)
 action('closeLanguagePacks', () => $('offlineLanguagePacks').close())
 $('offlineLanguageRows').addEventListener('click',async event => {
   const button=event.target.closest('[data-offline-install]')
+  if (button) await installOfflineLanguage(button)
+})
+let offlineArchiveFallback
+action('offlineLanguageLocalFallback', () => installOfflineLanguage(offlineArchiveFallback, true))
+
+async function installOfflineLanguage(button, fromArchive = false) {
   if (!button || offlineInstallBusy) return
   offlineInstallBusy=true
   const { offlineInstall: code, languageName } = button.dataset
   const packName = `${languageName}语言包`
-  const local = button.hasAttribute('data-local')
-  const needsArchive = button.hasAttribute('data-needs-archive')
+  const local = fromArchive || button.hasAttribute('data-local')
+  const fallback = $('offlineLanguageLocalFallback')
   const buttons=$('offlineLanguageRows').querySelectorAll('button')
   buttons.forEach(control=>control.disabled=true)
+  fallback.disabled = true
   const bar = $('offlineLanguageProgress')
   const percentLabel = $('offlineLanguagePercent')
   const status = $('offlineLanguageStatus')
@@ -1033,12 +1041,13 @@ $('offlineLanguageRows').addEventListener('click',async event => {
   let timer
   try {
     const body = {code}
-    if (needsArchive) {
+    if (fromArchive) {
       const [archive] = await window.api.pickOfflinePack()
       if (!archive) return
       body.archive = archive
     }
-    button.textContent = '安装中…'
+    fallback.hidden = true
+    button.textContent = local ? '安装中…' : '下载中…'
     bar.setAttribute('aria-label', `${packName}${local ? '安装' : '下载'}进度`)
     bar.value = 0
     percentLabel.textContent = '0%'
@@ -1051,9 +1060,22 @@ $('offlineLanguageRows').addEventListener('click',async event => {
     const installed = languages.languages.find(row => row.code === code)
     if (installed?.ready) status.textContent = `已安装${packName}。`
   }
-  catch (error) { button.textContent = needsArchive ? '选择 ZIP' : '重试'; status.textContent = error.message }
-  finally { clearInterval(timer); downloadBox.hidden = true; offlineInstallBusy=false; buttons.forEach(control=>control.disabled=false) }
-})
+  catch (error) {
+    button.textContent = '重试'
+    status.textContent = error.message
+    if (button.hasAttribute('data-accepts-archive')) {
+      offlineArchiveFallback = button
+      fallback.hidden = false
+    }
+  }
+  finally {
+    clearInterval(timer)
+    downloadBox.hidden = true
+    offlineInstallBusy=false
+    fallback.disabled = false
+    buttons.forEach(control=>control.disabled=false)
+  }
+}
 action('openModel', async () => {
   setWorkArea('models')
   if (profileDirty() || profileBusy) return

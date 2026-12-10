@@ -265,7 +265,9 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
     from .checkpoints import open_checkpoint, translation_key
     checkpoint = open_checkpoint('translation', {'source':os.path.normcase(os.path.abspath(path)),
         'fingerprint':before,'mode':translation_mode}, glossary, references, client)
-    from .document_translation_policy import without_glossary
+    from .document_translation_policy import automatic, without_glossary
+    from .glossary.technical_usage import english_guidance
+    use_terminology = automatic()
     from .work_progress import format_callback
     glossary,references=without_glossary(references)
     cached_whole = {}
@@ -359,6 +361,8 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
                     append_runs(styled,piece_groups)
                     continue
                 terms = _build_glossary_text(select_relevant_terms(piece,glossary,limit=24))
+                if use_terminology and (usage := english_guidance(piece)):
+                    terms += '\n【按词义区分的术语说明】\n' + usage
                 prompt = f'【术语数据】\n{terms}\n【参考材料】\n{context}\n{page_context.prompt(seg)}\n【待译原文】\n{piece}'
                 if len(piece_groups) > 1:
                     prompt += '\n【需保留的原文样式片段】\n' + json.dumps([{'id':g['id'],'text':g['text']} for g in piece_groups], ensure_ascii=False)

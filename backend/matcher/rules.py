@@ -15,12 +15,17 @@ AUTO_FIX_PRIORITIES = (1, 2)
 
 
 def check_rules(segments, glossary):
+    from ..glossary.technical_usage import english_senses, sense_anchors
+    contextual = {anchor:{use['target'] for use in sense['uses']}
+                  for sense in english_senses() for anchor in sense_anchors(sense)}
     wrong = {}
     accepted = set()
     for entry in glossary.entries:
         accepted.update(v.casefold() for v in [entry.en, *entry.variants])
         if entry.priority in AUTO_FIX_PRIORITIES:
             for variant in entry.wrong_variants:
+                if variant.casefold() in contextual.get(entry.zh,()):
+                    continue  # The spelling is valid for a different sense.
                 wrong.setdefault(variant.casefold(), []).append(entry)
     findings = []
     for seg in segments:

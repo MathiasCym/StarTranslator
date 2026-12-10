@@ -102,6 +102,31 @@ def read(comparison_id):
     return value
 
 
+def aligned_sources(comparison_id, segments, output_path, output_hash):
+    """Locate the original of a saved, unchanged translation segment."""
+    if not comparison_id:
+        return {}
+    try:
+        paired = read(comparison_id)
+    except (OSError, ValueError):
+        return {}
+    if (paired['output_changed'] or paired['output_path'] != output_path
+            or paired['output_hash'] != output_hash):
+        return {}
+    originals = {(row['locator'],row['translation']):row['source'] for row in paired['rows'] if row['editable']}
+    is_pdf = Path(paired['source_name']).suffix.lower() == '.pdf'
+    sources = {}
+    for segment in segments:
+        source = originals.get((segment.locator,segment.text))
+        if source is None and is_pdf and segment.locator.startswith('body/') and segment.locator.endswith('/span0'):
+            # PDF reconstruction can write a paragraph that Word later reads
+            # as a single span. Require its full saved text and parent locator.
+            source = originals.get((segment.locator.removesuffix('/span0'),segment.text))
+        if source:
+            sources[segment.id] = source
+    return sources
+
+
 def update(comparison_id, output):
     from .speaker_notes import processing
     with processing(read(comparison_id).get('include_ppt_notes',True)):

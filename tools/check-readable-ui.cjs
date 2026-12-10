@@ -161,9 +161,10 @@ server.listen(0,'127.0.0.1',async()=>{
   const optionalRows=()=>run("[...$('optionalLanguagesTitle').parentElement.querySelectorAll('.offline-language-row')].map(row=>row.innerText.trim())")
   const initialRows=await optionalRows()
   assert.equal(initialRows.length,3)
-  assert.equal(initialRows[0],'繁体中文\n与英语双向直译 · 约 139 MiB\n下载')
-  assert.equal(initialRows[1],'日语\n与简体中文、英语双向直译 · 约 485 MiB\n选择 ZIP')
-  assert.equal(initialRows[2],'韩语\n与简体中文、英语双向直译 · 约 367 MiB\n选择 ZIP')
+  assert.equal(initialRows[0],'繁体中文\n与英语双向直译 · 约 139 MiB\n下载并安装')
+  assert.equal(initialRows[1],'日语\n与简体中文、英语双向直译 · 约 485 MiB\n下载并安装')
+  assert.equal(initialRows[2],'韩语\n与简体中文、英语双向直译 · 约 367 MiB\n下载并安装')
+  assert.equal(await run("$('offlineLanguageLocalFallback').hidden"),true)
   assert.equal(await run("$('offlineLanguageDownload').hidden"),true)
   await snap('offline-language-packs')
   await run(`(async()=>{const original=callApi, status=await original('GET','/api/offline/languages');
@@ -192,7 +193,7 @@ server.listen(0,'127.0.0.1',async()=>{
   assert.match(await run("$('offlineLanguageStatus').textContent"),/正在安装繁体中文语言包/)
   await run("window.finishTestLanguageInstall();void (callApi=window.testOriginalLanguageApi)");await wait(100)
   assert.deepEqual(await run('window.testLanguageInstall'),['zh-Hant-TW'])
-  assert.deepEqual(await optionalRows(),[initialRows[0].replace(/下载$/,'已安装'),...initialRows.slice(1)])
+  assert.deepEqual(await optionalRows(),[initialRows[0].replace(/下载并安装$/,'已安装'),...initialRows.slice(1)])
   assert.equal(await run("$('offlineLanguageDownload').hidden"),true)
   assert.equal(await run("$('offlineLanguageStatus').textContent"),'已安装繁体中文语言包。')
   await snap('offline-language-packs-installed')
@@ -205,9 +206,11 @@ server.listen(0,'127.0.0.1',async()=>{
   })
   const japaneseButton = "document.querySelector('[data-offline-install=ja-JP]')"
   await run(`(async()=>{const original=callApi, status=await original('GET','/api/offline/languages');
-    window.testPickedPack=null;
+    window.testPickedPack=null;window.languageRequests=[];
     callApi=async(method,path,body)=>{
       if(method==='POST' && path==='/api/offline/languages'){
+        window.languageRequests.push(body);
+        if(body.code==='ja-JP' && !body.archive)throw new Error('下载语言包失败，请检查网络后重试。');
         window.testPickedPack=body;
         return {...status,languages:status.languages.map(row=>row.code===body.code?{...row,ready:true}:row)};
       }
@@ -215,10 +218,17 @@ server.listen(0,'127.0.0.1',async()=>{
     };
   })()`)
   await run(`${japaneseButton}.click()`);await wait(150)
+  assert.deepEqual(await run('window.languageRequests'),[{code:'ja-JP'}])
+  assert.match(await run("$('offlineLanguageStatus').textContent"),/下载语言包失败/)
+  assert.equal(await run("$('offlineLanguageLocalFallback').hidden"),false)
+  await run("$('offlineLanguageLocalFallback').click()");await wait(150)
   assert.equal(await run(`!${japaneseButton}.disabled && $('offlineLanguageDownload').hidden && !window.testPickedPack`),true)
-  await run(`${japaneseButton}.click()`);await wait(150)
+  await run("$('offlineLanguageLocalFallback').click()");await wait(150)
   assert.deepEqual(await run('window.testPickedPack'),{code:'ja-JP',archive:zipFixture})
   assert.equal(await run("$('offlineLanguageStatus').textContent"),'已安装日语语言包。')
+  await run("document.querySelector('[data-offline-install=ko]').click()");await wait(150)
+  assert.deepEqual(await run('window.testPickedPack'),{code:'ko'})
+  assert.equal(await run("$('offlineLanguageLocalFallback').hidden"),true)
   await run('void (callApi=window.testOriginalLanguageApi)')
   await run("$('closeLanguagePacks').click()")
   assert.equal(await run("document.activeElement.id"),'openDocumentLanguagePacks')

@@ -82,7 +82,13 @@ jobs:
       - name: Verify old-runtime small-update launcher and automatic restart
         run: node --test tests/test_small_updater.js
       - name: Build and apply verified small updates from recent releases
-        run: node tools/build-incremental.cjs
+        run: |
+          node tools/build-incremental.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $index = Get-Content -LiteralPath dist/incremental/incremental.json -Raw | ConvertFrom-Json
+          if ($index.version -eq '2.5.4' -and -not ($index.patches | Where-Object { $_.from -eq '2.5.3' })) {
+            throw 'Release 2.5.4 requires a verified 2.5.3 incremental update.'
+          }
       - name: Publish verified release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

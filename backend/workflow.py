@@ -513,9 +513,13 @@ def auto_review(result, glossary, references, cancel, progress, on_finding=None,
             if segment.editable and contains_chinese(segment.text):
                 pending.setdefault(segment.locator,{'reason':'自动翻译未完成，已保留原文。'})
     unchecked={s.locator for s in segments if s.locator in pending and s.editable}
+    aligned_sources = None
+    if Path(result['source']).suffix.lower()=='.pdf' and result.get('comparison_id'):
+        from . import comparison
+        aligned_sources = comparison.aligned_sources(result['comparison_id'],segments,translated_path,before) or None
     findings, stats = check_segments([s for s in segments if s.locator not in unchecked], glossary, True,
         client=client, references=refs, cancel=cancel, progress=progress, on_finding=on_finding,
-        workers=workers,expect_english=True,checkpoint_origin=result['source'])
+        workers=workers,expect_english=True,checkpoint_origin=result['source'],aligned_sources=aligned_sources)
     stats['review_processing_status'] = stats['model_status']
     manual=[]
     for segment in segments:

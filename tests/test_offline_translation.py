@@ -36,8 +36,8 @@ class OfflinePacksTests(unittest.TestCase):
                   patch.object(offline_packs, 'urlopen', side_effect=AssertionError('accessed network'))):
                 before = next(row for row in offline_packs.status()['languages'] if row['code'] == code)
                 self.assertFalse(before['ready'])
-                self.assertTrue(before['local'])
-                self.assertTrue(before['needs_archive'])
+                self.assertFalse(before['local'])
+                self.assertTrue(before['accepts_archive'])
                 wrong_archive = root / 'wrong.zip'
                 wrong_archive.write_bytes(b'incorrect package')
                 with self.assertRaisesRegex(ValueError, '语言包校验失败'):
@@ -50,6 +50,23 @@ class OfflinePacksTests(unittest.TestCase):
                     self.assertEqual(offline_packs.route(src, dst), [root / 'profile' / 'standalone-ja' / route])
                 with self.assertRaisesRegex(ValueError, '安装日语、韩语'):
                     offline_packs.route('zh-CN', 'ko')
+
+                profile=root/'download-profile'
+                events=[]
+                def download(path,url,size,progress,*,resumable):
+                    self.assertEqual(url,offline_split.RELEASE+archive.name+'?download=1')
+                    self.assertEqual(size,spec['bytes'])
+                    self.assertTrue(resumable)
+                    self.assertEqual(offline_packs.status()['download']['phase'],'downloading')
+                    path.write_bytes(archive.read_bytes())
+                    progress(size,'downloading')
+                    events.append(offline_packs.status()['download'])
+                with (patch.object(offline_packs,'local_root',return_value=profile),
+                      patch.object(offline_packs,'download_file',side_effect=download)):
+                    downloaded=offline_packs.install(code)
+                self.assertTrue(next(row for row in downloaded['languages'] if row['code']==code)['ready'])
+                self.assertEqual(events[0]['downloaded_bytes'],spec['bytes'])
+                self.assertFalse((profile/'.standalone-download'/archive.name).exists())
 
     def test_routes_have_exactly_one_source_to_target_step(self):
         from itertools import permutations
@@ -342,6 +359,24 @@ class OfflineTranslationTests(unittest.TestCase):
                         self.assertIn('controller connection', extract(output['translation_path'])[0].text)
                     else:
                         self.assertIsNone(output['translation_path'])
+
+    def test_combined_unifies_a_paired_short_label_in_word_ppt_and_pdf(self):
+        glossary = Glossary([GlossaryEntry('场景','preset',priority=1)])
+        fixture = test_checkpoint_process.CheckpointProcessTests().source
+        for suffix in ('.docx','.pptx','.pdf'):
+            with self.subTest(format=suffix):
+                folder=self.root/suffix[1:];folder.mkdir()
+                source=fixture(folder,suffix,['场景预设','应用场景','场景'])
+                before=source.read_bytes()
+                with (patch('backend.workflow.store.load_glossary',return_value=glossary),
+                      patch('backend.offline_translation.translate',side_effect=['Preset','Scinario','Scenario'])):
+                    result=self.result(workflow.start({'kind':'translate_review','paths':[str(source)],
+                        'direction':'zh-en','combined_output':'final','translation_engine':'offline'}))
+                self.assertEqual(result['stats']['consistency_hits'],1)
+                self.assertEqual(result['automatic_summary']['applied'],1)
+                segments=extract(result['outputs'][0]['path'])
+                self.assertEqual([s.text for s in segments if s.editable],['Preset','Scenario','Scenario'])
+                self.assertEqual(source.read_bytes(),before)
 
     def test_combined_retains_usable_translation_if_local_review_fails(self):
         source = self.root/'source.txt'

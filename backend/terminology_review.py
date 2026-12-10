@@ -4,6 +4,7 @@ import re
 import threading
 import unicodedata
 from .glossary import catalog
+from .glossary.technical_usage import english_senses, sense_anchors, sense_uses
 from .text_integrity import prose,validate_identifiers
 from .models import Finding
 from .checkpoints import open_checkpoint
@@ -70,16 +71,20 @@ def target_forms(words, language):
     return forms
 
 
-def requirements(source,current,glossary,reference,src,dst):
+def requirements(source,current,glossary,reference,src,dst,*,confirmed=None):
     candidates={}
-    def add(anchor,targets,origin,aliases=(),wrong=(),note='',concept=''):
+    contextual = english_senses() if dst=='en-US' and (src in ('zh-CN','zh-Hant-TW') or not source) else ()
+    scoped_anchors = {anchor for entry in contextual for anchor in sense_anchors(entry)}
+    def add(anchor,targets,origin,aliases=(),wrong=(),note='',concept='',verify_sense=False):
         if not anchor or not any(targets) or not contains(source or current,anchor):return
         key=(normal(anchor),concept) if concept else normal(anchor)
         row=candidates.setdefault(key,{'source':anchor,'targets':[],'aliases':[],'wrong_variants':[],'origin':origin,'note':note,'reference_english':concept})
+        if verify_sense:row['核对两种词义的实际对应位置']=True
         for name,values in [('targets',targets),('aliases',aliases),('wrong_variants',wrong)]:
             row[name]+=list(v for v in values if v and v not in row[name])
     for entry in glossary.entries:
         if entry.priority!=1:continue
+        if entry.zh in scoped_anchors:continue
         if dst=='en-US':
             if source and src=='zh-CN':add(entry.zh,[entry.en],'本机已确认词库',entry.variants,note=entry.note)
             else:
@@ -89,6 +94,7 @@ def requirements(source,current,glossary,reference,src,dst):
     for row in reference.get('entries',[]):
         terms=row.get('terms',{});target=terms.get(dst)
         if not target:continue
+        if terms.get(src) in scoped_anchors or terms.get('zh-CN') in scoped_anchors:continue
         if not source and dst in ('en-US','zh-CN'):continue
         maintained=row.get('maintenance',{}).get(dst,{})
         if maintained and maintained.get('priority')!=1:continue
@@ -114,6 +120,15 @@ def requirements(source,current,glossary,reference,src,dst):
             # Independent review has no aligned original. Maintained target-
             # language errors must still be discoverable in the actual text.
             for form in wrong:add(form,[target],origin,aliases,wrong,note,concept)
+    for entry in contextual:
+        uses=sense_uses(entry,source)
+        targets=[use['target'] for use in entry['uses']]
+        if uses:
+            for target,anchor in uses:
+                add(anchor,[target],'按语境区分的术语',note=entry['note'],verify_sense=len(uses)>1)
+        else:
+            for anchor in entry['forms'] if source else entry['misspellings']:
+                add(anchor,targets,'按语境区分的术语',note=entry['note'])
     rows=[]
     source_value=normal(prose(source)) if source else ''
     source_spans={row['source']:term_intervals(source_value,[row['source']])
@@ -131,7 +146,10 @@ def requirements(source,current,glossary,reference,src,dst):
             expected=sum(span not in contained for span in source_spans[row['source']])
             if not expected:continue
         actual=occurrences(current,target_forms(row['targets']+row['aliases'],dst))
-        if actual>=max(1,expected) and not any(contains(current,v) for v in row['wrong_variants']):continue
+        if actual>=max(1,expected) and not row.get('核对两种词义的实际对应位置') and not any(contains(current,v) for v in row['wrong_variants']):
+            if source and confirmed is not None:
+                confirmed.append(row)
+            continue
         row={**row,'id':str(len(rows)),'source_occurrences':expected,'standard_or_alias_occurrences':actual};rows.append(row)
     return rows
 
@@ -174,18 +192,29 @@ def augment(segments,glossary,findings,stats,*,source_language=None,target_langu
         reference={'entries':[]};catalog_error=str(error)
         stats.setdefault('warnings',[]).append('官方术语检查未完成：'+catalog_error)
     sources=aligned_sources or (references.aligned_sources(segments) if hasattr(references,'aligned_sources') else {})
-    work=[];covered=0
+    work=[];examples={}
+
+    def term_key(segment,row):
+        return (segment.file_path or segment.file,normal(row['source']),
+                frozenset(normal(word) for word in row['targets']))
+
     for segment in segments:
         if not segment.editable:continue
         source=sources.get(segment.id,'')
-        rows=requirements(source,segment.text,glossary,reference,src,dst)
+        confirmed=[]
+        rows=requirements(source,segment.text,glossary,reference,src,dst,confirmed=confirmed)
+        for row in confirmed:
+            uses=examples.setdefault(term_key(segment,row),[])
+            example={'对应原文':source[:240],'译文':segment.text[:240]}
+            if len(uses)<2 and example not in uses:
+                uses.append(example)
         # An existing usable term correction already covers this standard.
         rows=[row for row in rows if row['source_occurrences']>1 or not any(
               f.segment_id==segment.id and f.editable and
+              (not source or normal(f.concept_zh)==normal(row['source'])) and
               any(contains(f.suggested,word) for word in target_forms(row['targets'],dst)) for f in findings)]
         if rows:
             for start in range(0,len(rows),12):work.append((segment,source,rows[start:start+12]))
-        else:covered+=1
     stats['terminology_candidates']=sum(len(rows) for _,_,rows in work)
     stats['terminology_status']='complete'
     if catalog_error:
@@ -202,7 +231,9 @@ def augment(segments,glossary,findings,stats,*,source_language=None,target_langu
     emit(progress,0,len(work),'正在逐项核对术语、允许别名与原文语境','terminology')
     def check(item):
         segment,source,rows=item;error='';reused=False;whole=False
-        payload={'目标语言':dst,'对应原文':source,'当前译文':segment.text,'术语待核对':rows,
+        contextual_rows=[{**row,'本文件其他位置的用法':examples[term_key(segment,row)]}
+                         if term_key(segment,row) in examples else row for row in rows]
+        payload={'目标语言':dst,'对应原文':source,'当前译文':segment.text,'术语待核对':contextual_rows,
                  '语境':'\n'.join(s.text for s in context.neighbors(segment))[:5000]}
         key=['v1','@draft' if checkpoint_origin else segment.file_path,segment.locator,payload]
         answer=checkpoint.get(key) if checkpoint else None
@@ -219,6 +250,7 @@ def augment(segments,glossary,findings,stats,*,source_language=None,target_langu
                         **({'待独立裁定的术语判断':adjudication} if attempt==2 else {})},ensure_ascii=False),
                         system='这是文档校对阶段的术语检查。逐项核对清单，不能只审语法后返回空结果。'
                         '先确认原文是否确实使用该词条含义与领域，不能将工程术语强加给财务或日常表达。'
+                        '结合本文件其他位置的用法核对指向同一对象的术语及其拼写。相同字面在不同语境可有不同含义，只有所指相同时才统一用法。'
                         '实际译文已采用清单允许别名、正常词形（包括英语正常复数）或允许保留的品牌人名拼写时，返回acceptable并说明。清单之外仅仅意思相近，不代表符合已确认标准，应提出规范建议。逐次核对原文多次出现的位置，不能因为一处已正确就漏掉另一处错译。'
                         '日语、韩语的动词或形容词正常活用可以没有词典原形的完整字串；需辨别词形与不同词义，不能把句中的活用改成语法错误的原形。'
                         '词条与当前语境不适用时返回not_applicable。若原词只是另一个复合词的字面子串，例如“控制”出现在表示设备的“控制器”内，不要套用动作词条。'

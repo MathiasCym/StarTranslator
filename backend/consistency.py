@@ -9,9 +9,11 @@ from .models import Finding
 from .document_context import DocumentContext
 from .matcher.retriever import _form_pattern
 from .translation_policy import validate_document_text
+from .glossary.technical_usage import english_senses, sense_anchors, sense_uses
 
 from .text_integrity import CHINESE
 WORDS = re.compile(r'[A-Za-z0-9]+')
+SHORT_LABEL = re.compile(r'[A-Za-z]+(?:[ -][A-Za-z]+){0,3}')
 PERIOD_TITLE = re.compile(r'(?<![A-Za-z0-9])(?P<period>H[12]|[12]H|(?:first|second)[\s-]+half(?:\s+of\s+(?:the\s+)?year)?)\s+(?P<noun>strateg(?:y|ies)|plans?|outlook|review|summary|results?|performance|priorities|objectives?|goals?)(?![A-Za-z0-9])', re.I)
 
 
@@ -104,15 +106,18 @@ def _safe(source, target):
     return True
 
 
-def check_consistency(segments, glossary, references=None, aligned_sources=None):
+def check_consistency(segments, glossary, references=None, aligned_sources=None, *, confirmed_short_only=False):
     sources = aligned_sources if aligned_sources is not None else _source_map(segments, references)
     ambiguous = ambiguous_sources(glossary)
     by_zh = defaultdict(list)
     for entry in glossary.entries: by_zh[entry.zh.strip()].append(entry)
+    form_owners = defaultdict(set)
+    for entry in glossary.entries:
+        for form in [entry.en, *entry.variants]: form_owners[signature(form)].add(entry.zh)
     findings, occupied = [], defaultdict(list)
     original_context = DocumentContext([replace(seg, text=sources.get(seg.id) or seg.text) for seg in segments])
 
-    def add(seg, found, preferred, zh, reason, matches):
+    def add(seg, found, preferred, zh, reason, matches, *, standard=False):
         if signature(found) == signature(preferred): return
         matches = [m for m in matches if not any(m.start() < end and m.end() > start for start, end in occupied[seg.id])]
         if not matches: return
@@ -123,16 +128,42 @@ def check_consistency(segments, glossary, references=None, aligned_sources=None)
             reason=reason+'这是全文用语统一建议，不代表原写法一定错误，请确认后应用。',
             editable=seg.editable, not_editable_reason=seg.not_editable_reason,
             context=(('对应原稿：'+sources[seg.id]+'\n') if sources.get(seg.id) else '')+seg.text,
-            occurrences=len(matches)))
+            occurrences=len(matches), terminology_standard=standard))
 
     # Exact paired glossary terms can be made consistent across the file.
+    senses = english_senses()
+    contextual = {anchor for entry in senses for anchor in sense_anchors(entry)}
+    for seg in segments:
+        source = sources.get(seg.id) or ''
+        found = seg.text.strip()
+        for entry in senses:
+            uses = sense_uses(entry,source)
+            if len(uses)!=1:
+                continue
+            preferred, anchor = uses[0]
+            alternates = {use['target'] for use in entry['uses']} | set(entry['misspellings'])
+            spelling = found.casefold()
+            if spelling.removesuffix('s') not in alternates or spelling.removesuffix('s')==preferred or not _safe(source,seg.text):
+                continue
+            if spelling.endswith('s'):
+                preferred += 's'
+            preferred = preferred.upper() if found.isupper() else preferred.capitalize() if found.istitle() else preferred
+            add(seg,found,preferred,anchor,'原稿明确了术语所指；使用本处词义对应的英文。',
+                list(re.finditer(re.escape(found),seg.text)),standard=True)
+
+    short_standards = {zh: next((e.en for e in by_zh[zh] if e.priority == 1 and _safe(zh, e.en)), '')
+                       for zh in {source.strip() for source in sources.values() if source}
+                       if zh in by_zh and zh not in ambiguous and zh not in contextual and 2 <= len(zh) <= 3
+                       and all(CHINESE.fullmatch(char) for char in zh)}
     repeated = defaultdict(list)
     for seg in segments:
         source = sources.get(seg.id, '').strip()
+        if source in contextual: continue
         original = replace(seg, text=source)
         noun = original_context.object_name(original)
         if '块' in source and not noun: continue
-        if source in by_zh and reusable_source(source, ambiguous) and len(seg.text) <= 900 and _safe(source, seg.text):
+        short_label = short_standards.get(source) and SHORT_LABEL.fullmatch(seg.text.strip())
+        if source in by_zh and (short_label or (not confirmed_short_only and reusable_source(source, ambiguous))) and len(seg.text) <= 900 and _safe(source, seg.text):
             repeated[(seg.file_path or seg.file, seg.source, noun, source)].append(seg)
     for (_, _, _, source), group in repeated.items():
         if len({signature(seg.text) for seg in group}) < 2: continue
@@ -140,18 +171,32 @@ def check_consistency(segments, glossary, references=None, aligned_sources=None)
         if any(_abbreviation(e) and all(signature(seg.text) in _acronym_forms(e) for seg in group) for e in entries):
             continue  # First-use expansions and the acronym itself are both legitimate.
         standard = next((e.en for e in entries if e.priority == 1 and _safe(source, e.en)), '')
-        preferred = standard or group[0].text
+        short_label = bool(short_standards.get(source))
+        if short_label:
+            # A repeated label needs an actual use of the confirmed term in this
+            # document. A draft's first occurrence alone is no evidence.
+            witness = next((seg for seg in group if seg.editable and signature(seg.text) == signature(standard)), None)
+            if witness is None:
+                continue
+            preferred = witness.text.strip()
+        else:
+            preferred = standard or group[0].text
         where = f'第 {group[0].slide} 页' if group[0].slide else f'段 {group[0].para}'
         for seg in group:
-            add(seg, seg.text, preferred, source, '同一中文原文出现不同译法；'+('优先采用已确认的词库标准。' if standard else f'参考本文件{where}已经采用的译法。'), list(re.finditer(re.escape(seg.text), seg.text)))
+            found = seg.text.strip() if short_label else seg.text
+            owners = form_owners.get(signature(found)) if short_label else None
+            if owners and source not in owners:
+                continue  # A spelling that is a different known term needs contextual review.
+            add(seg, found, preferred, source, '同一中文原文出现不同译法；'+('优先采用已确认的词库标准。' if standard else f'参考本文件{where}已经采用的译法。'),
+                list(re.finditer(re.escape(found), seg.text)), standard=short_label)
+
+    if confirmed_short_only:
+        return findings
 
     # Index forms by their first token instead of scanning every glossary form for every paragraph.
     indexed = defaultdict(list)
-    form_owners = defaultdict(set)
-    for entry in glossary.entries:
-        for form in [entry.en, *entry.variants]: form_owners[signature(form)].add(entry.zh)
     for index, entry in enumerate(glossary.entries):
-        if entry.zh in ambiguous or _abbreviation(entry) or '块' in entry.zh: continue
+        if entry.zh in ambiguous or entry.zh in contextual or _abbreviation(entry) or '块' in entry.zh: continue
         for form in dict.fromkeys([entry.en, *entry.variants]):
             words = WORDS.findall(form.casefold())
             if words and len(form) >= 3 and len(form_owners[signature(form)]) == 1:

@@ -1,6 +1,17 @@
 {
   "schema": 1,
   "source": "星译官技术参数使用规范（维护补充，2026-11-06；非官方表新增译法）",
+  "english_senses": [
+    {
+      "forms": ["场景", "場景"],
+      "note": "诺瓦产品中可保存、调用的场景预设功能用 preset。产品的应用、使用或部署场景用 scenario。结合当前段落及紧邻标题判断所指。两个词义可以在同一份文档中并存。Scinario 是 scenario 的拼写错误。",
+      "uses": [
+        {"target": "preset", "anchors": ["场景预设", "预设场景", "保存场景", "调用场景", "場景預設", "預設場景", "儲存場景", "調用場景"]},
+        {"target": "scenario", "anchors": ["应用场景", "使用场景", "部署场景", "适用场景", "應用場景", "使用場景", "部署場景", "適用場景"]}
+      ],
+      "misspellings": ["scinario", "scinarios"]
+    }
+  ],
   "references": [
     {
       "title": "Sony ILME-FX2B 日文帮助：動画設定（動画）",

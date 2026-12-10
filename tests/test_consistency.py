@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 from docx import Document
 from pptx import Presentation
 from pptx.util import Inches, Pt
@@ -92,6 +92,26 @@ class ConsistencyTests(unittest.TestCase):
         self.assertEqual(check_consistency(values,g),[])
         hits = check_consistency(values,g,aligned_sources={'1':'采用逐点校正。','2':'现在应用逐点校正。'})
         self.assertEqual([(f.found_text,f.suggested) for f in hits],[('pixel calibration','pixel-level calibration')])
+
+    def test_scene_senses_are_separate_even_when_bare_labels_repeat(self):
+        glossary = Glossary([GlossaryEntry('场景','preset',priority=1)])
+        values = [segment(1,'Preset'), segment(2,'Scinario'), segment(3,'Preset'),
+                  segment(4,'Scenario'), segment(5,'Scenario'), segment(6,'Scinario')]
+        sources = {'1':'场景预设','2':'应用场景','3':'场景','4':'场景','5':'保存场景','6':'场景'}
+        self.assertEqual(check_consistency(values,glossary),[])
+        hits = check_consistency(values,glossary,aligned_sources=sources)
+        self.assertEqual([(f.segment_id,f.found_text,f.suggested) for f in hits],
+                         [('2','Scinario','Scenario'),('5','Scenario','Preset')])
+        self.assertTrue(all(f.terminology_standard for f in hits))
+
+    def test_short_labels_do_not_copy_an_unverified_variant_or_ambiguous_standard(self):
+        values = [segment(1,'Scene'), segment(2,'Scinario')]
+        sources = {'1':'场景','2':'场景'}
+        preset = GlossaryEntry('场景','preset',priority=1)
+        self.assertEqual(check_consistency(values,Glossary([preset]),aligned_sources=sources),[])
+        values[0].text = 'Preset'
+        ambiguous = Glossary([preset,GlossaryEntry('场景','scenario',priority=1)])
+        self.assertEqual(check_consistency(values,ambiguous,aligned_sources=sources),[])
 
     def test_nested_alias_cannot_duplicate_a_canonical_prefix(self):
         g = Glossary([GlossaryEntry('点间距','pixel pitch',['pitch','dot pitch'],priority=1)])
@@ -280,6 +300,68 @@ class ConsistencyWorkflowTests(unittest.TestCase):
             for name in a.namelist():
                 if name.startswith('word/media/'): self.assertEqual(a.read(name),b.read(name))
         self.assertEqual(source.read_bytes(),original)
+
+    def test_combined_review_saves_verified_short_label_without_changing_compound(self):
+        source=self.root/'preset.docx';doc=Document()
+        for text in ('场景预设','应用场景','场景','场景'):
+            doc.add_paragraph().add_run(text).bold=True
+        doc.save(source)
+        before=source.read_bytes()
+        glossary=Glossary([GlossaryEntry('场景','preset',priority=1),
+                           GlossaryEntry('应用场景','application scenario',priority=1)])
+
+        class Model:
+            def __init__(self): self.translations=iter(['Preset','Scinario','Scenario','Preset'])
+            def chat_json(self,prompt,**kwargs):
+                if '【待译原文】' in prompt:
+                    text=next(self.translations)
+                    return {'translation':text,'runs':[{'id':0,'text':text}]}
+                if '术语待核对' in prompt:
+                    rows=json.loads(prompt)['术语待核对']
+                    return {'reviewed':True,'decisions':[{'id':row['id'],'status':'acceptable',
+                            'reason':'Fixture leaves this to the document-level check.'} for row in rows]}
+                return []
+
+        job={'id':'preset-label-final','cancel':threading.Event(),'status':'running'}
+        with (patch('backend.workflow.store.load_glossary',return_value=glossary),
+              patch('backend.terminology_review.catalog.effective',return_value={'entries':[]})):
+            workflow.run(job,{'kind':'translate_review','paths':[str(source)],'_client':Model(),
+                'combined_output':'final','output_dir':str(self.root/'out'),'workers':1})
+        self.assertEqual(job['status'],'complete')
+        result=job['result'];self.assertEqual(result['stats']['consistency_hits'],1)
+        paragraphs=Document(result['outputs'][0]['path']).paragraphs
+        self.assertEqual([p.text for p in paragraphs],['Preset','Scenario','Scenario','Preset'])
+        self.assertTrue(all(p.runs[0].bold for p in paragraphs))
+        self.assertEqual(source.read_bytes(),before)
+
+    def test_pdf_saved_spans_are_aligned_to_the_paired_original_before_review(self):
+        from test_checkpoint_process import CheckpointProcessTests
+        from backend import comparison
+
+        src=CheckpointProcessTests().source(self.root,'.pdf',['场景预设','应用场景','场景'])
+        glossary=Glossary([GlossaryEntry('场景','preset',priority=1)])
+
+        class Model:
+            def __init__(self): self.translations=iter(['Preset','Scinario','Scenario'])
+            def chat_json(self,prompt,**kwargs):
+                if '【待译原文】' in prompt:
+                    return {'translation':next(self.translations)}
+                if '术语待核对' in prompt:
+                    rows=json.loads(prompt)['术语待核对']
+                    return {'reviewed':True,'decisions':[{'id':row['id'],'status':'not_applicable',
+                            'reason':'Fixture only checks the exact short label.'} for row in rows]}
+                return []
+
+        model=Model()
+        result=translate_file(str(src),glossary,None,output_dir=str(self.root/'draft'),client=model,workers=1)
+        draft=result['path']
+        segments=extract(draft)
+        aligned=comparison.aligned_sources(result['comparison_id'],segments,draft,workflow.store.fingerprint(draft))
+        self.assertEqual([aligned.get(s.id) for s in segments if s.editable],['场景预设','应用场景','场景'])
+        with patch('backend.terminology_review.catalog.effective',return_value={'entries':[]}):
+            review=workflow.auto_review(result,glossary,None,threading.Event(),lambda *args:None,client=model,workers=1)
+        self.assertEqual([(f.found_text,f.suggested) for f in review['local']['findings'] if f.method=='consistency'],
+                         [('Scinario','Scenario')])
 
 
 if __name__=='__main__': unittest.main()

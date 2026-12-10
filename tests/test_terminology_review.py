@@ -50,6 +50,50 @@ class TerminologyTests(unittest.TestCase):
         self.assertEqual(model.term_calls,1);self.assertEqual(stats['terminology_status'],'complete')
         self.assertEqual([(f.found_text,f.suggested,f.kind) for f in findings],[('レート','リフレッシュレート','term')])
 
+    def test_term_check_uses_same_document_evidence_across_pages_and_languages(self):
+        cases={'en-US':('refresh rate','Set the update rate.','update rate'),
+               'zh-Hant-TW':('更新率','設定速率。','速率'),
+               'ja-JP':('リフレッシュレート','レートを設定します。','レート'),
+               'ko':('재생률','속도를 설정합니다.','속도')}
+        forms={language:case[0] for language,case in cases.items()}
+        reference={'entries':[{'terms':{'zh-CN':'刷新率',**forms}}]}
+        sources={'1':'设置刷新率。','2':'保存刷新率。','3':'启用刷新率。'}
+        for language,(standard,translation,wrong) in cases.items():
+            with self.subTest(language=language):
+                # The witness follows the issue and is several pages away.
+                values=[Segment('1','deck.pptx',translation,'slide1/shape1/p0',slide=1,file_path='deck.pptx'),
+                        Segment('2','deck.pptx',standard,'slide8/shape1/p0',slide=8,file_path='deck.pptx'),
+                        Segment('3','other.pptx',standard,'slide1/shape1/p0',slide=1,file_path='other.pptx')]
+                class Model:
+                    def chat_json(self,prompt,**kwargs):
+                        rows=json.loads(prompt)['术语待核对']
+                        self.reviewed_rows=rows
+                        return {'reviewed':True,'decisions':[{'id':rows[0]['id'],'status':'replace',
+                            'original':wrong,'replacement':standard,'reason':'相同设置项的标签需要统一。'}]}
+
+                model=Model()
+                with patch('backend.terminology_review.catalog.effective',return_value=reference):
+                    findings,stats=terms.augment(values,Glossary([]),[],{},aligned_sources=sources,
+                        source_language='zh-CN',target_language=language,client=model,workers=1)
+                self.assertEqual(stats['terminology_status'],'complete')
+                self.assertEqual([(f.segment_id,f.suggested) for f in findings],[('1',standard)])
+                self.assertEqual(model.reviewed_rows[0]['本文件其他位置的用法'],[{'对应原文':'保存刷新率。','译文':standard}])
+
+    def test_app_scenario_is_not_a_preset_requirement(self):
+        glossary=Glossary([GlossaryEntry('场景','preset',priority=1,wrong_variants=['scenario'])])
+        reference={'entries':[{'terms':{'zh-CN':'场景','en-US':'preset'}}]}
+        for source,current,expected in [('应用场景','Use this preset.','scenario'),
+                ('场景预设','Select a scenario.','preset'),('場景預設','Choose a scenario.','preset')]:
+            with self.subTest(source=source):
+                rows=terms.requirements(source,current,glossary,reference,'zh-CN','en-US')
+                self.assertEqual([row['targets'] for row in rows],[[expected]])
+        for current in ('Preset','Scenario'):
+            self.assertFalse(terms.requirements('场景',current,glossary,reference,'zh-CN','en-US'))
+        mixed=terms.requirements('配置场景预设，覆盖更多应用场景。','Configure scenarios to cover more presets.',
+                                 glossary,reference,'zh-CN','en-US')
+        self.assertEqual([row['targets'] for row in mixed],[['preset'],['scenario']])
+        self.assertTrue(all(row['核对两种词义的实际对应位置'] for row in mixed))
+
     def test_english_notes_in_chinese_selected_document_are_not_exempt_from_terms(self):
         rows=terms.requirements('The refresh rate is 60 Hz.','レートは60 Hzです。',Glossary([]),TABLE,'zh-CN','ja-JP')
         self.assertEqual(len(rows),1);self.assertEqual(rows[0]['source'],'Refresh rate')
