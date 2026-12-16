@@ -156,12 +156,16 @@ class QualityGateTests(unittest.TestCase):
         source=self.root/'advisory-source.docx';doc=Document();doc.add_paragraph('影院方案');doc.save(source)
         draft=self.root/'advisory-draft.docx';doc=Document();doc.add_paragraph('Cinema solution');doc.save(draft)
         issue={'kind':'layout','reason':'可调整标题的留白。'}
+        outdated={'kind':'visibility','reason':'旧译稿疑似有文字裁切。'}
         output=dict(path=str(draft),source=str(source),translation_complete=True,translated=1,review_status='complete',
-                    untranslated=0,status='needs_review',needs_review=1,review_items=[],warnings=[])
+                    untranslated=0,status='needs_review',needs_review=1,review_items=[],
+                    output_audit={'status':'partial','issues':[outdated]},
+                    warnings=[{'reason':'输出复查：'+outdated['reason'],'text':''}])
         review={'output':output,'local':{'segments':[],'findings':[]},
                 'stats':{'model_status':'complete','review_processing_status':'complete','warnings':[]}}
         saved=dict(output=str(draft),applied_count=0,untranslated=0,needs_review=2,
-                   failed=[{'reason':'可选措辞未通过安全检查。'}],output_audit={'status':'partial','issues':[issue]})
+                   failed=[{'reason':'可选措辞未通过安全检查。'}],output_audit={'status':'partial','issues':[issue]},
+                   content_warnings=['输出复查：'+issue['reason']])
         job=dict(id='advisory-complete',kind='translate_review',cancel=threading.Event(),status='running')
         with patch('backend.workflow.translate_file',return_value=output),patch('backend.workflow.auto_review',return_value=review),patch(
                 'backend.workflow.combined_report_data',return_value=review['local']),patch('backend.workflow.apply_report',return_value=saved):
@@ -169,6 +173,8 @@ class QualityGateTests(unittest.TestCase):
         self.assertEqual(job['status'],'complete')
         self.assertFalse(job['can_resume']);self.assertEqual(job['result']['completed_paths'],[str(source)])
         self.assertEqual(len(output['unapplied_changes']),1);self.assertEqual(output['output_audit']['issues'],[issue])
+        self.assertIn('输出复查：'+issue['reason'],[warning['reason'] for warning in output['warnings']])
+        self.assertNotIn('输出复查：'+outdated['reason'],[warning['reason'] for warning in output['warnings']])
         self.assertEqual(history.record(job['id'])['status'],'complete')
     def test_equal_selected_suggestions_are_all_marked_applied(self):
         source=self.root/'same.docx';doc=Document();doc.add_paragraph('dot spacing');doc.save(source);segment=extract(str(source))[0]

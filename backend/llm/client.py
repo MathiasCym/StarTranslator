@@ -5,6 +5,7 @@
 模型不可用或响应无效时抛 LLMUnavailable，不生成虚假的零错误报告。
 """
 import json
+import errno
 import http.client
 import logging
 import os
@@ -46,6 +47,20 @@ class LLMResponseInvalid(LLMUnavailable):
 class LLMRequestFailed(LLMUnavailable):
     """No immediate retry; only the bounded document recovery phase may probe."""
     retry_exhausted = True
+
+    def __init__(self, message, *, failure_kind=None):
+        super().__init__(message)
+        self.failure_kind = failure_kind
+
+
+def _timed_out(error):
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return (isinstance(reason, TimeoutError) or
+            getattr(reason, 'errno', None) == errno.ETIMEDOUT or
+            getattr(reason, 'winerror', None) == 10060)
+
+
+RESPONSE_TIMEOUT = '模型响应超时；已保留处理结果，可稍后继续未完成部分。'
 
 
 def _urlopen(request, timeout):
@@ -204,7 +219,8 @@ class LLMClient:
         from .transport_recovery import TransportStopped
         try:return self._post_retries(req)
         except TransportStopped as error:
-            failed=LLMRequestFailed('任务已取消。' if error.cancelled else '模型连接恢复仍未成功，已保留已完成译文与断点；请恢复连接后继续任务。')
+            failed=LLMRequestFailed('任务已取消。' if error.cancelled else error.message or '模型服务恢复仍未成功，可稍后继续任务。',
+                                    failure_kind=error.failure_kind)
             if not error.cancelled:failed.transport_epoch=error.epoch
             raise failed from None
         finally:self._transport.release()
@@ -214,17 +230,21 @@ class LLMClient:
     def can_recover_transport(self,epoch):return self._transport.may_recover(epoch)
 
     def _post_retries(self,req):
-        error_message = "无法连接模型服务，请检查网络或稍后重试。"
         for attempt in range(self.retries + 1):
             cancel = getattr(self, 'cancel', None)
             if cancel and cancel.is_set():
                 raise LLMRequestFailed('任务已取消。')
-            started = time.monotonic()
             from ..translation_activity import notify_transport
             self._transport.before(cancel,notify_transport)
+            started = time.monotonic()
+            phase = 'request'
+            retryable = True
+            status = None
             try:
                 with request_slot(cancel):
+                    started = time.monotonic()
                     with _urlopen(req, timeout=self.timeout) as resp:
+                        phase = 'response_body'
                         result = json.loads(resp.read().decode("utf-8"))
                 if not isinstance(result, dict) or result.get("error"):
                     raise LLMUnavailable("模型服务返回了无效响应，请稍后重试。")
@@ -232,30 +252,46 @@ class LLMClient:
                 logging.getLogger(__name__).info('Model request complete: attempt=%s elapsed=%.2fs', attempt+1, time.monotonic()-started)
                 return result
             except urllib.error.HTTPError as e:
-                error_message = self._http_error(e.code)
-                retryable = e.code in (429, 500, 502, 503, 504)
+                status = e.code
+                failure_kind = 'response_timeout' if status == 504 else 'request_timeout' if status == 408 else 'http_error'
+                error_message = RESPONSE_TIMEOUT if status == 504 else (
+                    '模型服务接收请求超时（HTTP 408），可稍后继续未完成部分。' if status == 408 else self._http_error(status))
+                retryable = status in (429, 500, 502, 503)
                 e.close()
-                if not retryable:
-                    raise LLMRequestFailed(error_message) from None
             except http.client.HTTPException:
                 # Chunked gateways may close without a terminating chunk. Never
                 # accept partial JSON, and never let IncompleteRead kill a file.
                 error_message = '模型响应传输中断，自动重试后仍未完成；已完成内容会保留，请稍后重试未完成部分。'
-            except (urllib.error.URLError, TimeoutError, OSError):
-                error_message = "无法连接模型服务，请检查网络或稍后重试。"
-                if self.provider == "intranet":
-                    error_message = "无法连接公司内网模型，请确认内网可达，并检查 VPN 是否影响连接。"
+                failure_kind = 'response_interrupted'
+            except (urllib.error.URLError, OSError) as error:
+                if _timed_out(error):
+                    # urllib wraps socket errors raised while opening/sending the
+                    # request. A bare timeout from getresponse/read is different.
+                    pending_request = phase == 'request' and isinstance(error, urllib.error.URLError)
+                    failure_kind = 'request_timeout' if pending_request else 'response_timeout'
+                    error_message = '连接模型或发送请求超时，可稍后继续未完成部分。' if pending_request else RESPONSE_TIMEOUT
+                    retryable = False
+                else:
+                    failed_connection = phase == 'request' and isinstance(error, urllib.error.URLError)
+                    failure_kind = 'connection_error' if failed_connection else 'response_interrupted'
+                    error_message = ('无法连接公司内网模型，请确认内网可达，并检查 VPN 是否影响连接。'
+                        if self.provider == 'intranet' else '无法连接模型服务，请检查网络或稍后重试。') if failed_connection else (
+                        '模型响应传输中断，已完成内容会保留，请稍后重试未完成部分。')
             except (json.JSONDecodeError, UnicodeDecodeError):
                 raise LLMUnavailable("模型服务返回的内容无法解析，请稍后重试。") from None
-            logging.getLogger(__name__).warning('Model request incomplete: attempt=%s elapsed=%.2fs retry=%s',
-                attempt+1, time.monotonic()-started, attempt < self.retries)
-            if attempt < self.retries:
-                delay = 1.5 * (attempt + 1)
-                if cancel:
-                    if cancel.wait(delay): raise LLMRequestFailed('任务已取消。')
-                else:
-                    time.sleep(delay)
-        failed=LLMRequestFailed(error_message);failed.transport_epoch=self._transport.failure()
+            retry = retryable and attempt < self.retries
+            logging.getLogger(__name__).warning('Model request incomplete: kind=%s phase=%s status=%s attempt=%s elapsed=%.2fs retry=%s',
+                failure_kind, phase, status, attempt+1, time.monotonic()-started, retry)
+            if not retry:
+                break
+            delay = 1.5 * (attempt + 1)
+            if cancel:
+                if cancel.wait(delay): raise LLMRequestFailed('任务已取消。')
+            else:
+                time.sleep(delay)
+        failed = LLMRequestFailed(error_message, failure_kind=failure_kind)
+        if failure_kind != 'http_error' or retryable:
+            failed.transport_epoch = self._transport.failure(error_message, failure_kind)
         raise failed from None
 
     def _headers(self) -> dict:

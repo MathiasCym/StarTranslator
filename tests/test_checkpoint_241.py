@@ -67,7 +67,11 @@ class WorkflowTests(unittest.TestCase):
                 if isinstance(value,dict) and 'translation' in value and 'A9' in payload.get('待译原文',''):value={**value,'translation':value['translation']+' A9'}
                 return value
         data=self.options(path,'zh-CN','ko',kind='translate')
-        with patch('backend.checkpoints.policy',side_effect=lambda stage:SHIPPED_241[stage]):first=self.job(data,Model(fixtures.SAMPLES['ko'],cancel_after=1))
+        # 2.4.1 only wrote per-item checkpoints. Seed those alone, then use
+        # today's full workflow for the resumed task and the fresh control.
+        with patch('backend.document_resume.open_progress',return_value=None), \
+                patch('backend.checkpoints.policy',side_effect=SHIPPED_241.__getitem__):
+            first=self.job(data,Model(fixtures.SAMPLES['ko'],cancel_after=1))
         self.assertEqual(first['status'],'cancelled')
         resumed_model=Model(fixtures.SAMPLES['ko']);resumed=self.job({'resume_from':first['id']},resumed_model)
         self.assertEqual(resumed['status'],'complete',resumed.get('result'));self.assertEqual(resumed_model.translations,1)

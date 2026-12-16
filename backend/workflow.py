@@ -26,6 +26,7 @@ from .document_input import validate_document_input
 from . import history
 from . import task_queue
 from . import document_languages
+from . import document_resume
 from .llm.client import LLMClient
 from .text_integrity import CHINESE, contains_chinese, prose
 from .document_translation_core import IncompleteTranslation, verify_translation_delivery, publish_new_file
@@ -33,6 +34,7 @@ from .document_translation_core import IncompleteTranslation, verify_translation
 JOBS = {}
 REPORTS = {}
 LOCK = threading.Lock()
+INITIAL_PENDING_NOTICE = '最终文件已保存，初稿尚未交付。可以继续任务补交初稿。'
 
 
 def snapshot(job):
@@ -44,13 +46,13 @@ def snapshot(job):
 
 
 def output_needs_processing(output):
-    return bool(output.get('draft_pending') or output.get('untranslated') or output.get('review_error') or
+    return bool(output.get('draft_pending') or output.get('initial_pending') or output.get('untranslated') or output.get('review_error') or
         any(item.get('retryable') or item.get('kind') in ('untranslated', 'chinese', 'structure', 'text')
             for item in (output.get('output_audit') or {}).get('issues', [])) or
         any(item.get('service_unavailable') for item in output.get('review_items', [])))
 
 
-def publish_translation_copy(output, directory, cancel, *, incomplete=False):
+def publish_translation_copy(output, directory, cancel, *, incomplete=False, expected_hash=None):
     draft = Path(output['path'])
     suffix=document_languages.SUFFIXES[document_languages.pair(output.get('direction','zh-en'))[1]]
     with OUTPUT_LOCK:
@@ -59,6 +61,8 @@ def publish_translation_copy(output, directory, cancel, *, incomplete=False):
         os.close(fd)
         try:
             shutil.copyfile(draft, temporary)
+            if expected_hash and store.fingerprint(temporary)!=expected_hash:
+                raise ValueError('初稿在保存期间发生变化，请继续任务重试。')
             def guard():
                 check_cancel(cancel)
                 if output.get('source_fingerprint') and store.fingerprint(output['source']) != output['source_fingerprint']:
@@ -88,6 +92,31 @@ def publish_usable_translation(result, cancel):
             comparison.update(result['comparison_id'], result['path'])
         except Exception:
             result['comparison_id'] = None
+
+
+def publish_initial_translation(output, draft, cancel, file_progress=None):
+    output.update(translation_path=None,initial_pending=True)
+    output['warnings']=[item for item in output.get('warnings',[]) if item.get('reason')!=INITIAL_PENDING_NOTICE]
+    try:
+        draft_hash=store.fingerprint(draft['path'])
+        previous=document_resume.saved_stage(file_progress,'initial')
+        if previous and previous['output']['draft_hash']==draft_hash:
+            output['translation_path']=previous['output']['path']
+        else:
+            verify_translation_delivery(draft['path'],draft.get('direction','zh-en'),untranslated=draft.get('untranslated',0),
+                                        audit=draft.get('output_audit'),source=draft['source'])
+            output['translation_path']=publish_translation_copy(draft,output['target_dir'],cancel,expected_hash=draft_hash)
+            document_resume.remember_stage(file_progress,'initial',{'path':output['translation_path'],'draft_hash':draft_hash})
+        output['initial_pending']=False
+    except Cancelled:
+        raise
+    except IncompleteTranslation:
+        pass
+    except Exception:
+        logging.getLogger(__name__).exception('Could not publish the separately requested initial translation')
+    if output['initial_pending']:
+        output['status']='needs_review'
+        output['warnings'].append({'reason':INITIAL_PENDING_NOTICE,'text':''})
 
 
 def can_resume_processing(job, outcome):
@@ -294,13 +323,43 @@ def _run(job,data):
                     final_only = combined and data.get('combined_output') == 'final'
                     private_delivery = not combined or data.get('_automatic_combined')
                     folder = store.data_dir() / 'translation-drafts' / job['id'] if final_only or private_delivery else data.get('output_dir')
+                    file_progress = document_resume.open_progress(path,data,current_context)
+                    saved = document_resume.saved_stage(file_progress,'delivered') if previous else None
+                    draft = document_resume.saved_stage(file_progress,'translated') if previous and not saved else None
+                    retry_initial = False
+                    if not saved and draft and not draft['output'].get('untranslated'):
+                        saved = document_resume.saved_stage(file_progress,'final')
+                        retry_initial = saved is not None
+                    if saved and (not combined or data.get('_automatic_combined')):
+                        output=saved['output']
+                        output['resumed_segments']=output.get('translated',0)+output.get('partially_translated',0)
+                        outputs.append(output)
+                        if combined:
+                            stats=saved['stats']
+                            stats['resumed_segments']=stats.get('judged',0)
+                            reviews.append({'output':output,'stats':stats})
+                        if retry_initial:
+                            progress(0,0,f'补交初稿 {index+1}/{len(paths)}：{Path(path).name}','export')
+                            publish_initial_translation(output,draft['output'],job['cancel'],file_progress)
+                            if not output['initial_pending']:
+                                document_resume.remember_stage(file_progress,'delivered',output,stats)
+                        if not output_needs_processing(output):
+                            job['result']['completed_paths'].append(path)
+                            progress(1,1,f'复用已完成文件 {index+1}/{len(paths)}：{Path(path).name}','export')
+                        continue
                     def activity(phase,message,done=0,total=0):
                         if phase=='translate' and job.get('phase')=='translate':done,total=job.get('done',0),job.get('total',0)
                         progress(done,total,f'处理 {index+1}/{len(paths)}：{Path(path).name}',phase,detail=message)
                     def translated_progress(n,t):
                         progress(n,t,f'翻译 {index+1}/{len(paths)}：{Path(path).name}',
                             'translate',detail=job.get('detail','正在翻译'))
-                    if offline:
+                    result = (document_resume.restore_translation(draft,folder)
+                              if document_resume.reusable_translation(draft,data.get('_automatic_combined'),offline) else None)
+                    reused_draft = result is not None
+                    if reused_draft:
+                        progress(0,0,f'继续处理 {index+1}/{len(paths)}：{Path(path).name}',
+                                 'preparing',detail='已载入原译稿，继续处理剩余部分')
+                    elif offline:
                         from .offline_translation import translate_document
                         result=translate_document(path,folder,data['direction'],job['cancel'],
                             progress=translated_progress,activity=activity)
@@ -308,16 +367,24 @@ def _run(job,data):
                         result = translate_file(path,glossary,references,folder,client=data.get('_client'),cancel=job['cancel'],workers=data.get('workers',3),translation_mode=data.get('translation_mode','faithful'),
                             activity=activity,defer_visual=combined,**({'direction':data['direction']} if data.get('direction','zh-en')!='zh-en' else {}),
                             progress=translated_progress)
+                    if not reused_draft and (not combined or data.get('_automatic_combined')):
+                        document_resume.remember_stage(file_progress,'translated',result)
                     result.setdefault('direction', data.get('direction', 'zh-en'))
                     result.update(staged=final_only, output_mode=data.get('combined_output', 'both'),
                                   target_dir=str(Path(data.get('output_dir') or Path(path).parent).absolute()))
                     if private_delivery:
                         result['staged'] = True
                     outputs.append(result)
+                    repaired_locations = ()
+                    repair_before_review = (reused_draft and combined and data.get('_automatic_combined')
+                                            and not offline and not result.get('translation_complete'))
                     if combined:
                         def review_progress(n,t,*message):
                             progress(n,t,f'校对 {index+1}/{len(paths)}：{Path(path).name}','check',detail=str(message[0]) if message else '正在检查术语与格式')
                         review_progress.stage=lambda phase,n,t,message:progress(n,t,f'校对 {index+1}/{len(paths)}：{Path(path).name}',phase,detail=message)
+                        if repair_before_review:
+                            result,repaired_locations=repair_resumed_draft(job,data,result,file_progress,review_progress)
+                            outputs[-1]=result
                         progress(0,0,f'校对 {index+1}/{len(paths)}：{Path(result["path"]).name}', 'check')
                         if offline:
                             from .offline_review import review as review_offline
@@ -325,14 +392,20 @@ def _run(job,data):
                         else:
                             review = auto_review(result, glossary, references, job['cancel'],
                                 review_progress,
+                                repaired_locations=repaired_locations,
                                 on_finding=None if data.get('_automatic_combined') else lambda items: job.setdefault('partial_findings', []).extend(items),
                                 format_progress=format_callback(activity),
                                 client=data.get('_client'), workers=data.get('workers',3),on_export=None if data.get('_automatic_combined') else lambda:progress(0,0,f'保存校对结果 {index+1}/{len(paths)}：{Path(path).name}','export'))
                         reviews.append(review)
                         if data.get('_automatic_combined') and not job['cancel'].is_set():
-                            if not offline:
+                            remaining=result.get('untranslated',0)
+                            if not offline and not repair_before_review:
                                 repair_pending_in_review(review,data.get('_client'),job['cancel'],review_progress)
-                            automatic_export(job,review,data,progress)
+                            automatic_export(job,review,data,progress,file_progress=file_progress)
+                            if (final_only and result.get('draft_pending') and 0<result.get('untranslated',0)<remaining
+                                    and document_resume.reusable_translation({'output':result},True,offline)):
+                                result['carried_corrections']=result['corrected']
+                                document_resume.remember_stage(file_progress,'translated',result)
                             if offline and result.get('staged'):
                                 publish_usable_translation(result, job['cancel'])
                         review_complete = result['review_status'] == 'complete'
@@ -341,9 +414,13 @@ def _run(job,data):
                             review_complete = processing == 'complete' and result.get('auto_exported') and not output_needs_processing(result)
                         if review_complete and not job['cancel'].is_set():
                             job['result']['completed_paths'].append(path)
+                            if data.get('_automatic_combined'):
+                                document_resume.remember_stage(file_progress,'delivered',result,review['stats'])
                     else:
                         publish_usable_translation(result, job['cancel'])
-                        if not output_needs_processing(result): job['result']['completed_paths'].append(path)
+                        if not output_needs_processing(result):
+                            job['result']['completed_paths'].append(path)
+                            document_resume.remember_stage(file_progress,'delivered',result)
                     check_cancel(job['cancel'])
                     progress(1,1,f'已完成 {index+1}/{len(paths)} 个文件','export')
                 except Cancelled:
@@ -465,7 +542,7 @@ def _run(job,data):
         if job.get('result') and private_delivery:
             job['result']['outputs']=[output for output in job['result']['outputs'] if not output.get('staged')]
             if job['result'].get('connection_interrupted'):
-                job['message']='模型连接中断，已保存处理进度，可继续任务。'
+                job['message']='模型请求未完成，已保存处理进度，可继续任务。'
         job['can_resume'] = can_resume_processing(job, outcome)
         try: history.finish({**job,'status':outcome}, data)
         except Exception:
@@ -477,7 +554,7 @@ def _run(job,data):
             if outcome=='complete': job['percent'] = 100
 
 
-def auto_review(result, glossary, references, cancel, progress, on_finding=None, on_export=None, client=None, workers=3, format_progress=None):
+def auto_review(result, glossary, references, cancel, progress, on_finding=None, on_export=None, client=None, workers=3, format_progress=None, *, repaired_locations=()):
     """Produce suggestions; applying any review change requires a user action."""
     if document_languages.extended(result.get('direction','zh-en')):
         from .multilingual_documents import auto_review as multilingual_review
@@ -519,7 +596,8 @@ def auto_review(result, glossary, references, cancel, progress, on_finding=None,
         aligned_sources = comparison.aligned_sources(result['comparison_id'],segments,translated_path,before) or None
     findings, stats = check_segments([s for s in segments if s.locator not in unchecked], glossary, True,
         client=client, references=refs, cancel=cancel, progress=progress, on_finding=on_finding,
-        workers=workers,expect_english=True,checkpoint_origin=result['source'],aligned_sources=aligned_sources)
+        workers=workers,expect_english=True,checkpoint_origin=result['source'],aligned_sources=aligned_sources,
+        repaired_locations=repaired_locations if aligned_sources is None else None)
     stats['review_processing_status'] = stats['model_status']
     manual=[]
     for segment in segments:
@@ -552,7 +630,8 @@ def auto_review(result, glossary, references, cancel, progress, on_finding=None,
         pending_files={f.file_path for f in manual}
         stats['completed_files']=[path for path in stats.get('completed_files',[]) if path not in pending_files]
         stats['findings']=len(findings);stats['model_status']='partial' if stats['model_status']=='complete' else stats['model_status']
-        stats['warnings'].insert(0,f'{len(manual)} 处翻译或输出检查仍待核对，已在报告逐条标出；文件可正常保存，已完成部分可继续使用。')
+        stats['translation_pending_notice']=f'{len(manual)} 处翻译或输出检查仍待核对，已在报告逐条标出；文件可正常保存，已完成部分可继续使用。'
+        stats['warnings'].insert(0,stats['translation_pending_notice'])
         if on_finding:on_finding([f.to_dict() for f in manual])
     guard_source()
     if store.fingerprint(translated_path)!=before:raise ValueError('译文在校对期间被外部修改，已停止写入以保留修改。')
@@ -603,7 +682,7 @@ def combined_stats(job, reviews, outcome):
         'not_started' if not reviews else 'unavailable' if all(s=='unavailable' for s in processing_states)
         else 'partial' if errors or any(s!='complete' for s in processing_states) else 'complete')
     stats['warnings'] = [warning for r in reviews for warning in r['stats']['warnings']]
-    stats['findings'] = sum(len(r['local']['findings']) for r in reviews)
+    stats['findings'] = sum(len(r['local']['findings']) if 'local' in r else r['stats'].get('findings',0) for r in reviews)
     if result.get('outputs') and all(o.get('direction')=='en-zh' for o in result['outputs']):stats['target_language']='zh'
     elif result.get('outputs') and all(o.get('target_language') for o in result['outputs']):
         stats['target_language']=result['outputs'][0]['target_language']
@@ -673,12 +752,14 @@ def repair_pending_in_review(review,client,cancel,progress=None):
     pending=output.get('review_items',[])
     segments={s.id:s for s in review['local']['segments']}
     candidates=[]
+    from .document_translation_core import transport_recovered
     for finding in review['local']['findings']:
         if (finding.source!='translation' and not finding.reason.startswith('翻译待核对：')) or not finding.editable or finding.suggested:continue
         segment=segments.get(finding.segment_id)
         if not segment:continue
         matches=[item for item in pending if not item.get('image') and item.get('locator')==segment.locator
-                 and item.get('translation')==finding.found_text and not item.get('service_unavailable')
+                 and item.get('translation')==finding.found_text
+                 and (not item.get('service_unavailable') or transport_recovered(client,item.get('transport_epoch')))
                  and not item.get('unresolved_fragments')]
         if len(matches)==1 and matches[0].get('source_text'):
             candidates.append((finding,matches[0]))
@@ -716,7 +797,115 @@ def repair_pending_in_review(review,client,cancel,progress=None):
             logging.getLogger(__name__).warning('Targeted translation recovery did not complete: %s',type(error).__name__)
 
 
-def automatic_export(job,review,data,progress):
+def reconcile_saved_translation(output, saved, report, path, stats=None):
+    """Update translation state only from a successfully saved document."""
+    unresolved={item.get('locator') for item in (saved.get('output_audit') or {}).get('issues',[])
+                if item['kind']=='untranslated'}
+    unresolved.update(item['locator'] for item in saved.get('remaining_chinese',[]))
+    applied={f.segment_id for f in report['findings'] if f.source=='translation' and f.applied and f.file_path==path}
+    repaired={s.locator:s.text for s in report['segments'] if s.id in applied and s.file_path==path and s.locator not in unresolved}
+    pending=output.get('review_items',[])
+    repaired_items={item['locator']:item for item in pending if item.get('locator') in repaired and not item.get('image')}
+    partial=sum(bool(item.get('partial_translation')) for item in repaired_items.values())
+    newly_translated=sum(bool(item.get('partial_translation')) or item['translation']==item.get('source_text')
+                         for item in repaired_items.values())
+    output['translated']=output.get('translated',0)+newly_translated
+    output['partially_translated']=max(0,output.get('partially_translated',0)-partial)
+    output['review_items']=[item for item in pending if item.get('locator') not in repaired_items or item.get('image')]
+    if 'source_alignment' in output and repaired_items:
+        alignment=[item for item in output['source_alignment'] if item['locator'] not in repaired_items]
+        alignment.extend({'locator':locator,'translation':repaired[locator],'source':item['source_text']}
+                         for locator,item in repaired_items.items() if item.get('source_text'))
+        output['source_alignment']=alignment
+    if saved.get('output_audit') is not None:
+        prior_audit_notes={'输出复查：'+item['reason'] for item in (output.get('output_audit') or {}).get('issues',[])}
+        output['warnings']=[item for item in output.get('warnings',[]) if item.get('reason') not in prior_audit_notes]
+        output['output_audit']=saved['output_audit']
+    if 'remaining_chinese' in output:
+        output['remaining_chinese']=saved.get('remaining_chinese',[])
+    output['untranslated']=saved['untranslated']
+    output['translation_complete']=not saved.get('draft_pending') and not saved['untranslated'] and not any(
+        item.get('image') or item.get('service_unavailable') for item in output['review_items'])
+    if stats is not None:
+        obsolete=stats.pop('translation_pending_notice',None)
+        stats['warnings']=[message for message in stats.get('warnings',[]) if message!=obsolete]
+        output['warnings']=[item for item in output.get('warnings',[])
+                            if item.get('reason')!=obsolete and item.get('stage')!='save_audit']
+        stats['unreviewed']=max(0,stats.get('unreviewed',0)-len(repaired_items))
+        stats['manual_review']=max(0,stats.get('manual_review',0)-len(repaired_items))
+        if output.get('direction','zh-en')=='zh-en' and 'remaining_chinese' in saved:
+            stats['residual_chinese']=len(saved['remaining_chinese'])
+        if (repaired_items and not output['review_items'] and not stats['unreviewed']
+                and not stats.get('errors') and not stats.get('truncated') and stats.get('model_status')!='cancelled'):
+            stats.update(model_status='complete',review_processing_status='complete')
+            output['review_status']='complete'
+    return len(repaired_items)
+
+
+def save_repaired_draft(job, data, draft, report, edits, stats, file_progress):
+    """Persist validated translation repairs before applying any proofreading edits."""
+    from copy import deepcopy
+    from . import comparison
+    path=draft['path']
+    repair_edits=[edit for edit in edits if report['findings'][edit['index']].source=='translation']
+    if not repair_edits:
+        return draft
+    option={**report['output_options'][path], 'target_dir':str(Path(path).parent), 'comparison_id':None}
+    private_report={**report, '_private_translation':True, 'segments':deepcopy(report['segments']),
+        'hashes':dict(report['hashes']), 'findings':deepcopy(report['findings']), 'output_options':{path:option}}
+    try:
+        saved=apply_report({'report_id':job['id'],'path':path,'edits':repair_edits,'save_unchanged':True},
+                           client=data.get('_client'),internal_report=private_report)
+        updated={**draft}
+        if not reconcile_saved_translation(updated,saved,private_report,path,dict(stats or {})):
+            return draft
+        updated.update(path=saved['output'], draft=saved['draft_pending'],draft_pending=saved['draft_pending'],
+                       carried_corrections=draft.get('carried_corrections',0)+saved['applied_count'])
+        if draft.get('comparison_id'):
+            try:
+                paired=comparison.read(draft['comparison_id'])
+                updated['comparison_id']=comparison.restore(paired,draft['source'],updated['path'])
+                if updated['comparison_id']:comparison.update(updated['comparison_id'],updated['path'])
+            except (OSError,ValueError):
+                updated['comparison_id']=None
+        document_resume.remember_stage(file_progress,'translated',updated)
+        return updated
+    except Cancelled:
+        raise
+    except Exception:
+        logging.getLogger(__name__).exception('Could not save verified translation repairs')
+        return draft
+
+
+def repair_resumed_draft(job, data, draft, file_progress, progress):
+    """Finish located translations before building proofreading request context."""
+    path=draft['path']
+    before=store.fingerprint(path)
+    segments=extract(path)
+    pending={item.get('locator'):item for item in draft.get('review_items',[]) if not item.get('image')}
+    findings=[]
+    for segment in segments:
+        item=pending.get(segment.locator)
+        if item and segment.editable and segment.text==item.get('translation'):
+            findings.append(Finding(segment_id=segment.id,file=segment.file,file_path=path,
+                slide=segment.slide,para=segment.para,source='translation',found_text=segment.text,
+                reason='翻译待核对：'+item['reason'],kind='grammar',method='rule',editable=True))
+    review={'output':draft,'local':{'segments':segments,'findings':findings,'hashes':{path:before}}}
+    repair_pending_in_review(review,data.get('_client'),job['cancel'],progress)
+    edits=[{'index':index,'text':finding.suggested} for index,finding in enumerate(findings) if finding.suggested]
+    if not edits:
+        return draft,()
+    report=combined_report_data([draft],[review])
+    report.update(include_ppt_notes=data.get('include_ppt_notes',False),_checkpoint_session=data['_checkpoint_session'],
+                  _cancel=job['cancel'])
+    report['output_options'][path].update(verify_delivery=True,origin_fingerprint=draft.get('source_fingerprint'),
+                                        can_save_draft=True)
+    updated=save_repaired_draft(job,data,draft,report,edits,None,file_progress)
+    remaining={item.get('locator') for item in updated.get('review_items',[])}
+    return updated,pending.keys()-remaining
+
+
+def automatic_export(job,review,data,progress,*,file_progress=None):
     """Compose the existing review and guarded export, without a second writer."""
     output=review['output'];path=output['path']
     offline = output.get('translation_engine') == 'offline'
@@ -740,49 +929,25 @@ def automatic_export(job,review,data,progress):
         edits.append({'index':index,'text':replacement})
     try:
         check_cancel(job['cancel'])
+        initial_draft=(save_repaired_draft(job,data,output,report,edits,review['stats'],file_progress)
+                       if output.get('output_mode')=='both' else None)
+        if initial_draft is output:
+            initial_draft=dict(output)
         saved=apply_report({'report_id':job['id'],'path':path,'edits':edits,'save_unchanged':True},client=data.get('_client'),internal_report=report,
             progress=lambda phase,n=0,t=0,message='':progress(n,t,f'正在完成：{Path(output["source"]).name}',phase,detail=message))
-        initial_copy=None
         pending_draft=saved.get('draft_pending',False)
-        if output.get('output_mode')=='both' and not pending_draft:
-            try:
-                verify_translation_delivery(path,output.get('direction','zh-en'),
-                    untranslated=output.get('untranslated',0),audit=output.get('output_audit'),source=output.get('source'))
-                initial_copy=publish_translation_copy(output,output['target_dir'],job['cancel'])
-            except IncompleteTranslation:
-                pass
-            except Exception:
-                logging.getLogger(__name__).exception('Could not publish the separately requested initial translation')
-                output.setdefault('warnings',[]).append({'reason':'已保存最终文件，未能另存初稿。','text':''})
+        reconcile_saved_translation(output,saved,report,path,review['stats'])
         output.update(path=saved['output'],comparison_id=saved.get('comparison_id') or output.get('comparison_id'),
-            translation_path=initial_copy,
-            corrected=saved['applied_count'],auto_exported=not pending_draft,review_exported=True,staged=False,
+            translation_path=None,initial_pending=False,
+            corrected=output.get('carried_corrections',0)+saved['applied_count'],auto_exported=not pending_draft,review_exported=True,staged=False,
             draft=pending_draft,draft_pending=pending_draft,
             format_review_deferred=False,layout_warnings=saved.get('layout_warnings',[]),
             layout_adjustments=[*output.get('layout_adjustments',[]),*saved.get('layout_adjustments',[])],
             layout_checked=saved.get('layout_checked',False),unapplied_changes=saved.get('failed',[]))
-        unresolved={item.get('locator') for item in (saved.get('output_audit') or {}).get('issues',[]) if item['kind']=='untranslated'}
-        repaired={segments.locator for finding in report['findings'] if finding.source=='translation' and finding.applied
-                  for segments in report['segments'] if segments.id==finding.segment_id and segments.file_path==path}
-        repaired-=unresolved
-        if repaired:
-            output['review_items']=[item for item in output.get('review_items',[]) if item.get('locator') not in repaired or item.get('image')]
-            review['stats']['unreviewed']=max(0,review['stats'].get('unreviewed',0)-len(repaired))
-            review['stats']['manual_review']=max(0,review['stats'].get('manual_review',0)-len(repaired))
-            if not output['review_items']:
-                review['stats']['warnings']=[message for message in review['stats'].get('warnings',[])
-                                             if message!='仍有源文未完成翻译；已保留，可从历史记录继续。']
-            if not output['review_items'] and not review['stats']['unreviewed'] and not review['stats'].get('errors'):
-                review['stats']['model_status']='complete';review['stats']['review_processing_status']='complete'
-                output['review_status']='complete'
-        if saved.get('output_audit') is not None:output['output_audit']=saved['output_audit']
-        output['untranslated']=saved['untranslated']
-        output['translation_complete']=not pending_draft and not saved['untranslated'] and not any(
-            item.get('image') or item.get('service_unavailable') for item in output.get('review_items',[]))
         if saved.get('format_review'):
             output['format_review']=saved['format_review']
             review['stats'].update(format_pages=saved['format_review'].get('pages',0),format_image_pages=saved['format_review'].get('image_pages',0))
-        output.setdefault('warnings',[]).extend({'reason':s,'text':''} for s in saved.get('content_warnings',[]))
+        output.setdefault('warnings',[]).extend({'reason':s,'text':'','stage':'save_audit'} for s in saved.get('content_warnings',[]))
         remaining=[f for f in report['findings'] if f.suggested and not f.applied and f.review_status!='superseded'
                    and f.source not in ('translation','quality','image')]
         output.setdefault('review_items',[]).extend({'slide':f.slide,'para':f.para,'reason':f.reason,
@@ -793,6 +958,11 @@ def automatic_export(job,review,data,progress):
         output['status']='needs_review' if pending_draft or output['needs_review'] or saved['failed'] else 'complete'
         if saved['failed']:
             output['warnings'].append({'reason':f'{len(saved["failed"])} 项修改未通过安全检查，已保留原文和可用文件。','text':''})
+        if initial_draft is not None and not pending_draft:
+            # Preserve the finished final if the initial save is interrupted.
+            if processing=='complete' and not output_needs_processing(output):
+                document_resume.remember_stage(file_progress,'final',output,review['stats'])
+            publish_initial_translation(output,initial_draft,job['cancel'],file_progress)
     except (Cancelled, IncompleteTranslation):raise
     except Exception as error:
         logging.getLogger(__name__).exception('Automatic final export unfinished')
@@ -817,6 +987,8 @@ def apply_report(data, progress=None, client=None, *, internal_report=None):
         from .speaker_notes import processing
         with export_lock, OUTPUT_LOCK, activate(report.get('_checkpoint_session')),processing(report.get('include_ppt_notes',True)):
             result = _apply_report(data, report, progress=progress, client=client)
+            if report.get('_private_translation'):
+                return result
             option = report.get('output_options',{}).get(data['path'],{})
             source = option.get('source',data['path'])
             automatic = internal_report is not None and report.get('_cancel') is not None
@@ -840,6 +1012,7 @@ def checked_replacement(path,value):
 
 def _apply_report(data, report, progress=None, client=None):
     automatic=report.get('_cancel') is not None
+    verify_visual=not report.get('_private_translation')
     def notify(phase,done=0,total=0,message=''):
         if automatic:
             check_cancel(report['_cancel'])
@@ -899,7 +1072,7 @@ def _apply_report(data, report, progress=None, client=None):
     audit_phase='final_audit' if automatic else 'render'
     pdf_expected=option.get('pdf_manifest')
     pdf_client=None
-    if pdf_source and report.get('use_llm',True):
+    if pdf_source and verify_visual and report.get('use_llm',True):
         import copy
         frozen=client if client is not None else report.get('_quality_client')
         pdf_client=copy.copy(frozen) if frozen is not None else LLMClient() if report.get('use_llm',True) else None
@@ -1067,7 +1240,7 @@ def _apply_report(data, report, progress=None, client=None):
             if Path(input_path).suffix.lower()=='.docx':
                 box_adjustments,box_warnings=getattr(document,'_star_word_layout_result',([],[]))
                 layout_adjustments+=box_adjustments;fitting_warnings+=box_warnings
-            visual_warnings,visual_adjustments=review_pptx(input_path,temporary,document,changed_locators,original_layout,client or LLMClient(),reference=option.get('source'),**visual_options) if is_pptx and not offline else ([],[])
+            visual_warnings,visual_adjustments=review_pptx(input_path,temporary,document,changed_locators,original_layout,client or LLMClient(),reference=option.get('source'),**visual_options) if is_pptx and not offline and verify_visual else ([],[])
             layout_adjustments+=visual_adjustments
             if is_pptx:visual_warnings+=verify_styles(document,paragraphs,original_styles,changed_locators)
             if visual_warnings:logging.getLogger(__name__).warning('Private format follow-up: %s',[(w.get('slide'),w.get('locator')) for w in visual_warnings])
@@ -1087,7 +1260,7 @@ def _apply_report(data, report, progress=None, client=None):
             if pdf_source:
                 from .pdf_quality import audit
                 output_audit=audit(temporary,pdf_expected,source=pdf_source,client=pdf_client,
-                    progress=lambda message,n,t:notify(audit_phase,n,t,message),**({'visual':False} if offline else {}))
+                    progress=lambda message,n,t:notify(audit_phase,n,t,message),**({'visual':False} if offline or not verify_visual else {}))
             if option.get('verify_delivery'):
                 try:
                     verify_translation_delivery(temporary,direction,untranslated=sum(
@@ -1229,4 +1402,4 @@ def _apply_report(data, report, progress=None, client=None):
         content_warnings.append(f'原 PDF 仍有图片文字或读取问题未解决，请查看{detail}中的图片位置。有效文件已保存。')
     return {'output':output,'report_path':path,'comparison_id':option.get('comparison_id'),'applied_count':len(done),'failed':failed,'overwritten':overwrite,'finding_updates':updates,'content_warnings':content_warnings,'draft_pending':pending_draft,
             'remaining_chinese':final_residuals,'untranslated':pending_count if reverse else pending_english_translation,'output_audit':output_audit,
-            'format_review':visual_audit,'layout_warnings':layout_warnings,'layout_adjustments':layout_adjustments,'layout_checked':is_pptx and not offline and not layout_warnings,'needs_review':len(layout_warnings)+len(final_residuals)+pending_images+len((output_audit or {}).get('issues',[]))}
+            'format_review':visual_audit,'layout_warnings':layout_warnings,'layout_adjustments':layout_adjustments,'layout_checked':is_pptx and not offline and verify_visual and not layout_warnings,'needs_review':len(layout_warnings)+len(final_residuals)+pending_images+len((output_audit or {}).get('issues',[]))}

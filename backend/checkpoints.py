@@ -13,6 +13,28 @@ from functools import lru_cache
 from pathlib import Path
 from .glossary.store import data_dir
 
+# Exact predecessor scopes for explicit 2.5.4 resumes. Transport changes
+# must not discard paragraph, terminology or PDF decisions already validated.
+SHIPPED_254 = {
+    'translation': 'f0655ab3992eaf452a7c6ca6ee2f6361f86558c3ff83d5d1e1f10a54c1620f5e',
+    'translation-zh': 'f58aaa227f55f834db4793411bc3d09acdd292a8f1cc5a6a9608813418f0bc8d',
+    'translation-multi': '25046c2c70640b473a1496383ff6df20ab067acc775dc9abd95ecaae260d2b0f',
+    'review': 'fdda17011481630d7a3b8a8a765b1bc32b308cf0e084b7f715df5a94e50ba2ab',
+    'review-zh': 'c57a04e45b0e841a280e91e4dc7a2365d79fb0dfd60ce6e797b88fbeebeb7fbb',
+    'review-multi': '94d22e4d74134de847550832fcc7b5c7cfd09d9a2a09ce779401b750c21fdf67',
+    'terminology-review': 'b8494f3644d272213607cc5a038dcf1c09bbe7e5b36b8b20593c1d5d613abb32',
+    'pdf-image': '39fbfd0adcf58b68989af63c074b636f675014990f65346e3c9fbbb5ab0cb48f',
+    'pdf-output': 'd9ff1d0abd363c2236a139a987ab4fc0fe5a8280521da6c4dd1b43ea5fa853f9',
+    'offline-translation': 'e86bbdf7d818cbdaae565de2af398c6105b26bb70232ea540126a420676396de',
+}
+
+# Carry over the local preview's verified draft and review requests when the
+# next preview changes the order in which it repairs and reviews that draft.
+PREVIEW_BEFORE_SCOPED_REVIEW = {
+    'document-progress': '6f2f3377f615564f045d5b81a447dce19ae3a41f9990c56426d7ef63d25ff7b9',
+    'review': '6b6cc50d3288d462d908df7eeb80f74150e085f4c20c7fd60910aee86bcca7c7',
+}
+
 # Read from the verified original 2.4.1 payload, not inferred from display tags.
 # Import only exact task/session scopes; callers revalidate cached content.
 SHIPPED_241={
@@ -135,6 +157,8 @@ def policy(stage):
     elif stage in ('translation-zh', 'review-zh'):names+=['reverse_translation.py','reverse_entities.py','reverse_validation.py','text_translation.py','formats.py','pdf_reflow.py','pdf_links.py','replacer/styled_text.py','extract/office.py','replacer/pptx_package.py']
     elif stage=='pdf-image':names+=['pdf_image_text.py','pdf_image_ocr.py','image_ocr.ps1','translation_policy.py']
     elif stage=='pdf-output':names+=['pdf_quality.py','word_native_preview.py','word_render.ps1','pdf_image_ocr.py','image_ocr.ps1']
+    elif stage=='pptx-visual':names+=['pptx_visual_review.py','pptx_render.ps1','replacer/pptx_readability.py']
+    elif stage=='document-progress':names+=['document_resume.py','workflow.py','comparison.py']
     else:
         names += (['translation.py', 'translation_policy.py', 'translation_batch.py', 'translation_residual.py', 'replacer/styled_text.py', 'extract/office.py', 'replacer/pptx_package.py']
                   if stage == 'translation' else ['matcher/__init__.py', 'matcher/judge.py', 'matcher/batch.py'])
@@ -173,11 +197,14 @@ class Checkpoint:
                     db.execute('INSERT OR REPLACE INTO checkpoint_scopes VALUES (?,?)',(self.scope,str(identity.get('source',''))))
                 rows = db.execute('SELECT item_key,value FROM checkpoints WHERE scope=? AND stage=?', (self.scope,stage)).fetchall()
                 if identity.get('task_session') is not None:
-                    for shipped in (PREVIEW_BEFORE_BOUNDARY_REPAIR, PREVIEW_BEFORE_QUANTITY_REVIEW,
+                    for shipped in (PREVIEW_BEFORE_SCOPED_REVIEW, SHIPPED_254, PREVIEW_BEFORE_BOUNDARY_REPAIR, PREVIEW_BEFORE_QUANTITY_REVIEW,
                                     SHIPPED_249, SHIPPED_248, SHIPPED_247, SHIPPED_246, SHIPPED_245, SHIPPED_244, SHIPPED_241):
                         if stage not in shipped:
                             continue
-                        legacy=digest({'policy':shipped[stage],'input':identity})
+                        legacy_input=identity
+                        if stage=='document-progress' and shipped is PREVIEW_BEFORE_SCOPED_REVIEW and identity.get('review_policy')==policy('review'):
+                            legacy_input={**identity,'review_policy':shipped['review']}
+                        legacy=digest({'policy':shipped[stage],'input':legacy_input})
                         known={key for key,_ in rows}
                         rows.extend((key,value) for key,value in db.execute(
                             'SELECT item_key,value FROM checkpoints WHERE scope=? AND stage=?',

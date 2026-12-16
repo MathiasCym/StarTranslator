@@ -259,7 +259,7 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
     original_styles=capture_styles(paragraphs) if is_pptx else None
     baseline = officecli_bridge.inspect(path, cancel=cancel) if is_pptx else None
     changed, style_warnings, review_items = [], [], []
-    translated, untranslated, service_failures, service_error = 0, 0, 0, ''
+    translated, untranslated = 0, 0
     # Read styles on the owning thread. Workers only return text/style data.
     prepared = {s.locator: style_groups(by_locator[s.locator]) for s in todo}
     from .checkpoints import open_checkpoint, translation_key
@@ -297,7 +297,32 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
             value={'translation':header_values[segment.text],'runs':[{'id':groups[0]['id'],'text':header_values[segment.text]}],'needs_style':False}
             cached_whole[segment.locator]=value
             checkpoint.put(translation_key(segment,segment.text,groups),value)
-    groups_by_page = {}
+    groups_by_page, restored_by_page = {}, {}
+    rejected_whole = set()
+    if cached_whole:
+        notify('preparing','正在核对可用断点')
+    for index, seg in enumerate(todo):
+        check_cancel(cancel)
+        key = seg.slide if seg.slide is not None else index // 12
+        whole=cached_whole.get(seg.locator)
+        if isinstance(whole,dict) and not whole.get('needs_style'):
+            groups=prepared[seg.locator]
+            try:
+                text=whole['translation']
+                if contains_chinese(text):raise ValueError('Incomplete checkpoint')
+                validate(seg.text,text)
+                runs=response_runs(whole,text,slice_groups(groups,0,len(seg.text),visual_keys=True))
+            except (ValueError,KeyError,TypeError):
+                rejected_whole.add(seg.locator)
+            else:
+                # Apply saved XML on the owner thread. A restored paragraph
+                # never enters the translation worker or its progress total.
+                write_styled(by_locator[seg.locator],groups,runs)
+                changed.append(seg.locator);translated+=1;checkpoint.used()
+                restored_by_page.setdefault(key,[]).append((seg,text))
+                continue
+        groups_by_page.setdefault(key,[]).append(seg)
+    pending_total=sum(map(len,groups_by_page.values()))
     from .consistency import DocumentTranslationMemory
     document_memory = DocumentTranslationMemory(segments, glossary)
     completed_count, progress_lock, active = [0], threading.RLock(), {}
@@ -308,22 +333,21 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
             else:active[segment.id]=state
             if finished:
                 completed_count[0]+=1
-                if progress:progress(completed_count[0],len(todo))
+                if progress:progress(completed_count[0],pending_total)
             counts=Counter(active.values())
             detail='；'.join(f'{label} {n} 处' for label,n in counts.items())
             # Counts are structured progress fields, rendered once by each UI.
             # Detail describes actual activity, including concurrent requests.
-            notify('translate',detail or '正在整理已验证译文与样式',completed_count[0],len(todo))
-    for index, seg in enumerate(todo):
-        # All text on one slide is sequential; Word uses context-aware blocks.
-        key = seg.slide if seg.slide is not None else index // 12
-        groups_by_page.setdefault(key, []).append((index, seg))
-    def page_worker(items):
+            notify('translate',detail or '正在整理已验证译文与样式',completed_count[0],pending_total)
+    def page_worker(batch):
+        key,items=batch
         memory, page_context = {}, DocumentContext(segments)
+        for segment,text in restored_by_page.get(key,[]):
+            page_context.remember(segment,segment.text,text)
         service_failures, service_error = 0, ''
         service_epoch=None
         results = []
-        for position, (index, seg) in enumerate(items):
+        for seg in items:
             local_styles = []
             local_epoch=None
             check_cancel(cancel)
@@ -332,20 +356,6 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
             processing(seg,'核对可用断点')
             from .translation_activity import RequestActivity
             request_client=RequestActivity(client,lambda state,s=seg:processing(s,state))
-            whole=cached_whole.get(seg.locator)
-            rejected_whole = False
-            if isinstance(whole,dict) and not whole.get('needs_style'):
-                try:
-                    text=whole['translation']
-                    if contains_chinese(text):raise ValueError('Incomplete checkpoint')
-                    validate(seg.text,text)
-                    runs=response_runs(whole,text,slice_groups(groups,0,len(seg.text),visual_keys=True))
-                except (ValueError,KeyError,TypeError):rejected_whole = True
-                else:
-                    checkpoint.used();page_context.remember(seg,seg.text,text)
-                    results.append((index,seg,groups,runs,True,False,[],[]))
-                    processing(seg,finished=True)
-                    continue
             styled, offset, paragraph_changed, retained_source = [], 0, False, False
             local_issues = []
             # Independent pages may run concurrently, but each paragraph gets
@@ -374,13 +384,14 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
                     if service_failures >= 2 and not transport_recovered(client,service_epoch):
                         raise LLMUnavailable(service_error)
                     cache_key = page_context.cache_key(seg, piece)
+                    key = translation_key(seg,piece,piece_groups)
+                    saved = checkpoint.get(key) if checkpoint else None
                     if len(piece_groups)==1 and cache_key in memory:
                         processing(seg,'复用已验证译文')
                         runs,local_style=[{'id':piece_groups[0]['id'],'text':memory[cache_key]}],False
                     else:
                         def translate_piece():
-                            key = translation_key(seg,piece,piece_groups)
-                            cached = checkpoint.get(key) if checkpoint and not (rejected_whole and piece == seg.text) else None
+                            cached = None if seg.locator in rejected_whole and piece == seg.text else saved
                             initial = None
                             if isinstance(cached,dict):
                                 try:
@@ -399,20 +410,12 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
                                 else:
                                     checkpoint.used()
                                     if not cached.get('needs_style'):return runs,False
-                            value = mapped_translation(request_client,prompt,piece,piece_groups,cancel,glossary,page_context,seg,translation_mode,
+                            return mapped_translation(request_client,prompt,piece,piece_groups,cancel,glossary,page_context,seg,translation_mode,
                                 initial_result=initial)
-                            if checkpoint:
-                                checkpoint.put(key,{'translation':''.join(run['text'] for run in value[0]),'runs':value[0],'needs_style':value[1]})
-                            return value
                         processing(seg,'等待文档内译法与内容校验')
                         runs, local_style = document_memory.translate(seg, piece, piece_groups,
                             translate_piece,
                             lambda: check_cancel(cancel))
-                        if checkpoint and seg.locator in getattr(document,'_star_pdf_headers',set()):
-                            checkpoint.put(translation_key(seg,piece,piece_groups),
-                                {'translation':''.join(r['text'] for r in runs),'runs':runs,'needs_style':local_style})
-                        if len(piece_groups)==1:
-                            memory[cache_key]=''.join(r['text'] for r in runs)
                     if is_pptx:
                         from .pptx_content import validate_labels
                         try:validate_labels(seg.text,piece,''.join(r['text'] for r in runs))
@@ -420,7 +423,12 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
                             # A repeated phrase may be valid on another slide,
                             # but borrow a label already present on this one.
                             runs,local_style=mapped_translation(request_client,prompt,piece,piece_groups,cancel,glossary,page_context,seg,translation_mode)
-                    page_context.remember(seg, piece, ''.join(r['text'] for r in runs))
+                    current_text=''.join(r['text'] for r in runs)
+                    if len(piece_groups)==1:memory[cache_key]=current_text
+                    if checkpoint:
+                        entry={'translation':current_text,'runs':runs,'needs_style':local_style}
+                        if saved!=entry:checkpoint.put(key,entry)
+                    page_context.remember(seg, piece, current_text)
                     service_failures = 0
                     paragraph_changed = True
                 except TranslationNeedsReview as error:
@@ -459,16 +467,13 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
                     local_styles.append({'slide': seg.slide, 'text': f'第 {seg.para} 段',
                         'reason': '该段沿用主要字体样式，请核对局部颜色、加粗等强调。'})
                 append_runs(styled,runs)
-            results.append((index, seg, groups, styled, paragraph_changed, retained_source, local_issues, local_styles,local_epoch))
+            results.append((seg, groups, styled, paragraph_changed, retained_source, local_issues, local_styles,local_epoch))
             processing(seg,finished=True)
         return results
     from .document_parallel import ordered_groups
-    index=0
-    for page_results in ordered_groups(groups_by_page.values(),page_worker,workers,cancel):
+    for page_results in ordered_groups(groups_by_page.items(),page_worker,workers,cancel):
         # Shared source-order execution; workers never mutate Office XML.
-        for result in page_results:
-            _,seg,groups,styled,paragraph_changed,retained_source,local_issues,local_styles=result[:8]
-            local_epoch=result[8] if len(result)>8 else None
+        for seg,groups,styled,paragraph_changed,retained_source,local_issues,local_styles,local_epoch in page_results:
             check_cancel(cancel)
             paragraph = by_locator[seg.locator]
             style_warnings.extend(local_styles)
@@ -489,7 +494,6 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
                     'reason': '；'.join(dict.fromkeys(local_issues)), 'retained_source': retained_source,
                     'service_unavailable':any('模型连接未能完成' in issue or '局部补译或修正未完成' in issue for issue in local_issues),
                     'transport_epoch':local_epoch})
-            index += 1
     check_cancel(cancel)
     # Repair content before proofreading, for every supported format. Never
     # label a partially translated document as ready for English proofreading.
@@ -509,14 +513,20 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
             if repair_failures>=2:break
             notify('repair',f'正在修复第 {repair_index+1} / {len(repairs)} 处未完成内容；保留已完成的译文',repair_index,len(repairs))
             try:
-                # Persistent connection failures already spent the transport
-                # retry budget; keep the resumable draft rather than flood it.
-                if service_failures>=2:break
                 source_groups=prepared[seg.locator]
                 mapped_groups=slice_groups(source_groups,0,len(seg.text),visual_keys=True)
                 context=DocumentContext(segments)
-                prompt=f'【待译原文】\n{seg.text}\n【当前未完成内容】\n{paragraph.text}\n{context.prompt(seg)}\n【术语数据】\n{_build_glossary_text(select_relevant_terms(seg.text,glossary,limit=24))}'
-                prompt+='\n逐项补齐漏译并修正与原文不符的数字、单位、型号；返回完整英文，不得留中文。'
+                if interrupted:
+                    # A timed-out request may still be running on the gateway.
+                    # The recovery request uses only directly relevant context.
+                    nearby='\n'.join(other.text for other in context.related(seg) if other.id!=seg.id)[:1500]
+                    prompt=f'【同一文本框或紧邻的文字，仅供理解】\n{nearby}\n【待译原文】\n{seg.text}'
+                else:
+                    prompt=f'【待译原文】\n{seg.text}\n【当前未完成内容】\n{paragraph.text}\n{context.prompt(seg)}'
+                terms=_build_glossary_text(select_relevant_terms(seg.text,glossary,limit=24))
+                if use_terminology and (usage := english_guidance(seg.text)):
+                    terms += '\n【按词义区分的术语说明】\n' + usage
+                prompt+=f'\n【术语数据】\n{terms}\n只处理待译原文，保留原文信息与格式，返回完整英文 JSON。'
                 prompt+='\n【需保留的原文样式片段】\n'+json.dumps([{'id':g['id'],'text':g['text']} for g in mapped_groups],ensure_ascii=False)
                 runs,needs_style=mapped_translation(client,prompt,seg.text,mapped_groups,cancel,glossary,context,seg,translation_mode)
                 fixed=''.join(r['text'] for r in runs)

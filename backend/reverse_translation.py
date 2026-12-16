@@ -484,7 +484,8 @@ def auto_review(result, glossary, references, cancel, progress, on_finding, on_e
         on_finding=on_finding, references=references, checkpoint_origin=result['source'],aligned_sources=sources,person_terms=result.get('person_terms'),workers=workers)
     if pending:
         stats['model_status']='partial';stats['unreviewed'] += len(pending)
-        stats['warnings'].append('仍有英文段落未完成翻译，已保留原文，可从断点继续。')
+        stats['translation_pending_notice']='仍有英文段落未完成翻译，已保留原文，可从断点继续。'
+        stats['warnings'].append(stats['translation_pending_notice'])
         for item in result['review_items']:
             segment=next((s for s in segments if s.text==item['translation']),None)
             if segment is not None:

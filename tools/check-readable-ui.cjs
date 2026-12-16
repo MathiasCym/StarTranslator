@@ -522,6 +522,8 @@ server.listen(0,'127.0.0.1',async()=>{
   assert.deepEqual(await run("[$('translationTitle').textContent,$('translationResume').hidden,$('translationFiles').textContent.includes('草稿'),$('translationFiles').textContent.includes('查看版式提示')]"),['高精度翻译完成',true,false,true])
   await run(`state.job.can_resume=true;showTranslation({automatic_combined:true,errors:[],outputs:[${JSON.stringify({...savedOutput,untranslated:1})}]},false)`)
   assert.deepEqual(await run("[$('translationTitle').textContent,$('translationResume').hidden,$('translationResume').textContent]"),['高精度翻译已保存',false,'继续补译'])
+  await run(`showTranslation({automatic_combined:true,errors:[],outputs:[${JSON.stringify({...savedOutput,initial_pending:true})}]},false)`)
+  assert.deepEqual(await run("[$('translationNotice').textContent.includes('初稿尚未交付'),$('translationResume').textContent]"),[true,'补交初稿'])
   const draft = {...savedOutput,draft_pending:true,untranslated:1,partially_translated:1,review_items:[{
    reason:'示例核对项',source_text:'原文',translation:'暫定稿',para:2,
    unresolved_fragments:[{source_text:'②未解决的一句',reason:'该句未通过原文复核'}]
@@ -652,7 +654,7 @@ server.listen(0,'127.0.0.1',async()=>{
   assert((await run("$('completionIssue').textContent")).includes('1 段'))
   await snap('completion-model-interruption')
   await run(`state.job={id:'network-fixture',status:'partial',can_resume:true,result:{outputs:[{review_items:Array.from({length:35},(_,i)=>({locator:String(i),service_unavailable:true}))}]}};state.report.stats={model_status:'partial',review_processing_status:'complete',manual_review:35,segments:18,judged:18,unreviewed:35};state.report.findings=[...Array.from({length:9},(_,i)=>({source:'text',method:'llm',editable:true,found_text:'Advice '+i,suggested:'Correction '+i})),...Array.from({length:35},(_,i)=>({source:'translation',method:'rule',editable:true,found_text:'Untranslated '+i,suggested:'',reason:'多语言翻译未完成：连接中断'}))];renderCheckCompletion()`)
-  assert((await run("$('reviewCompleteTitle').textContent")).includes('模型连接中断'))
+  assert((await run("$('reviewCompleteTitle').textContent")).includes('还有内容待补译'))
   assert((await run("$('completionIssue').textContent")).includes('35 处'))
   assert.equal(await run("$('completionResume').hidden"),false)
   assert((await run("$('completionReviewTitle').textContent")).includes('9 项校对建议'))

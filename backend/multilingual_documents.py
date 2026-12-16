@@ -610,7 +610,8 @@ def auto_review(result,glossary,references,cancel,progress,on_finding,on_export,
         source_language=result['source_language'],target_language=result['target_language'],workers=workers)
     if pending:
         stats.update(model_status='partial',review_processing_status='partial',manual_review=len(pending))
-        stats['unreviewed']+=len(pending);stats['warnings'].append('仍有源文未完成翻译；已保留，可从历史记录继续。')
+        stats['translation_pending_notice']='仍有源文未完成翻译；已保留，可从历史记录继续。'
+        stats['unreviewed']+=len(pending);stats['warnings'].append(stats['translation_pending_notice'])
         for item in result['review_items']:
             if item.get('image'):
                 finding=Finding(segment_id='image-'+item['locator'],file=Path(path).name,file_path=path,

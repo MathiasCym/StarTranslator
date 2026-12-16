@@ -1,5 +1,6 @@
 """Private render/compare/repair gate. No images or internal stages enter API results."""
 import json
+from hashlib import file_digest
 import os
 import shutil
 import subprocess
@@ -14,7 +15,7 @@ from .replacer.pptx_geometry import walk_shapes, bounds, has_text_frame
 from .replacer.pptx_layout import fit_document
 from .replacer.pptx_package import save_office
 from .text_integrity import contains_chinese
-from .llm.client import LLMResponseInvalid, LLMTruncated
+from .llm.client import LLMClient, LLMRequestFailed, LLMResponseInvalid, LLMTruncated
 
 RENDER_LOCK=threading.Lock()
 SYSTEM='''你是演示文稿版式审查员。必须观察两张页面图像：第一张是原稿，第二张是译文。
@@ -307,6 +308,12 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
     audit.update(pages=0,image_pages=0,native_pages=0,renderer='unavailable',status='pending')
     adjustments=[]
     final_fitting=[]
+    checkpoint=None
+    if isinstance(client,LLMClient):
+        from .checkpoints import Checkpoint
+        from .task_resume import model_identity
+        checkpoint=Checkpoint('pptx-visual',{'source':str(Path(reference or source).resolve()),
+            'model':model_identity(client),'target_language':target_language})
     with tempfile.TemporaryDirectory(prefix='star-layout-private-') as tmp:
         folder=Path(tmp)
         try:
@@ -342,23 +349,46 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
                     if original.get('native') and manifest.get('native'):
                         issues.extend(_native_issues(first,second,number,objects[number-1]))
                         native_seen.add(number);audit['native_pages']=len(native_seen)
-                    if vision_unavailable.is_set():return issues
                     if not callable(getattr(client,'chat_images_json',None)):
                         vision_unavailable.set();return issues
                     try:
                         inventory=_page_inventory(objects[number-1],first,second)
                         prompt=f'第 {number} 页；页面宽高为 {document.slide_width/12700:g} × {document.slide_height/12700:g} 点，所有坐标与尺寸单位为点。译文对象清单：\n'+json.dumps(inventory,ensure_ascii=False)+'\n本机对先前建议的测量反馈（请修正方案）：'+json.dumps([v for v in readability_feedback if v['slide']==number],ensure_ascii=False)
                         system=review_system(target_language)
-                        for attempt in range(2):
+                        images=[first['image'],second['image']]
+                        key=None;result=None
+                        if checkpoint:
+                            digests=[]
+                            for image in images:
+                                with Path(image).open('rb') as stream:digests.append(file_digest(stream,'sha256').hexdigest())
+                            key=[number,system,prompt,digests]
+                            result=checkpoint.get(key)
+                        from_cache=_valid_result(result)
+                        if from_cache:
+                            checkpoint.used()
+                        elif vision_unavailable.is_set():
+                            return issues
+                        for attempt in range(0 if from_cache else 2):
                             try:
-                                result=client.chat_images_json(prompt,images=[first['image'],second['image']],system=system,max_tokens=3200)
+                                result=client.chat_images_json(prompt,images=images,system=system,max_tokens=3200)
                             except (LLMResponseInvalid,LLMTruncated):
                                 result=None
                             _cancel(cancel)
-                            if _valid_result(result):break
+                            if _valid_result(result):
+                                if checkpoint:checkpoint.put(key,result)
+                                break
                             if not attempt:
                                 notify(f'正在重试第 {number} 页的图像检查')
                                 prompt+='\n上次结果不符合格式。请完整重查这一页；issues.kind 仅使用 clipping、overlap、crowded、inconsistent_size、other，所有问题附非空 reason；仅返回完整 JSON。'
+                    except LLMRequestFailed as error:
+                        _cancel(cancel)
+                        if error.failure_kind not in ('response_timeout','request_timeout'):
+                            vision_unavailable.set()
+                            logging.getLogger(__name__).warning('Page image comparison unavailable: %s',error)
+                            return issues
+                        incomplete_pages.add(number)
+                        issues.append({'slide':number,'text':'页面文字','kind':'image_incomplete','reason':str(error)})
+                        return issues
                     except Exception as error:
                         _cancel(cancel)
                         logging.getLogger(__name__).warning('Page image comparison unavailable (%s): %s',type(error).__name__,str(error)[:300])
@@ -466,7 +496,8 @@ def review_pptx(source,output,document,changed,snapshots,client,cancel=None,refe
             if vision_unavailable.is_set():
                 best_issues.append({'slide':None,'text':'','reason':'已完成可用的本机版式检查；当前模型未完成图像对照，请核对页面视觉效果。'})
                 notify('页面渲染完成；当前模型未完成图像审查，已保留本机排版检查结果',len(document.slides),len(document.slides))
-            audit['status']='partial' if vision_unavailable.is_set() or incomplete_pages else 'complete'
+            audit['status']='partial' if vision_unavailable.is_set() or incomplete_pages or any(
+                issue.get('kind')=='image_incomplete' for issue in best_issues) else 'complete'
             audit['native_verified']=native_rendering
             if not audit['native_verified']:
                 best_issues.append({'slide':None,'text':'PowerPoint 实际版式未核实','kind':'compatible_render',

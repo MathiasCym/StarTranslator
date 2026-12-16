@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.error import URLError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -72,6 +73,29 @@ class BatchFixture:
 
 
 class TransportTests(unittest.TestCase):
+    def test_response_timeouts_do_not_resend_and_recovery_keeps_the_reason(self):
+        client = LLMClient(provider='intranet', api_key='')
+        client._transport.cooldown = 0
+        with patch('backend.llm.client._urlopen', side_effect=TimeoutError('private detail')) as send:
+            for _ in range(3):
+                with self.assertRaisesRegex(LLMRequestFailed, '模型响应超时') as failure:
+                    client.chat_json('synthetic fixture')
+                self.assertEqual(failure.exception.failure_kind, 'response_timeout')
+                self.assertNotIn('private', str(failure.exception))
+            self.assertEqual(send.call_count, 2)  # one timed-out request and one cooldown probe
+
+    def test_read_timeout_and_unreachable_network_are_distinct(self):
+        client = LLMClient(provider='intranet', api_key='', retries=0)
+        stream = io.BytesIO()
+        with patch.object(stream, 'read', side_effect=TimeoutError), patch('backend.llm.client._urlopen', return_value=stream), \
+                self.assertLogs('backend.llm.client') as logs, self.assertRaisesRegex(LLMRequestFailed, '模型响应超时'):
+            client.chat_json('synthetic fixture')
+        self.assertIn('phase=response_body', logs.output[0])
+        for error, message in ((URLError(TimeoutError()), '发送请求超时'), (URLError('unreachable'), '检查 VPN')):
+            client = LLMClient(provider='intranet', api_key='', retries=0)
+            with patch('backend.llm.client._urlopen', side_effect=error), self.assertRaisesRegex(LLMRequestFailed, message):
+                client.chat_json('synthetic fixture')
+
     def test_real_chunked_disconnect_retries_without_accepting_partial_json(self):
         calls = []
         class Handler(BaseHTTPRequestHandler):
@@ -438,6 +462,81 @@ class CheckpointTests(unittest.TestCase):
         send.assert_not_called();self.assertEqual(stats['resumed_segments'],2)
         self.assertEqual(Document(self.source).paragraphs[0].text,'pythsical output')
 
+    def test_repaired_ppt_draft_rechecks_changed_page_without_resending_other_pages(self):
+        from backend.task_resume import activate
+        paths = []
+        for texts in (('HDMI link latency', 'Distributed link'), ('HDMI latency and stability', 'Distributed link')):
+            deck = Presentation()
+            for text in texts:
+                slide = deck.slides.add_slide(deck.slide_layouts[6])
+                slide.shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(1)).text = text
+            path = self.root / f'draft-{len(paths)}.pptx'
+            deck.save(path); paths.append(path)
+        with activate('explicit-resume'):
+            with patch('backend.llm.client._urlopen', side_effect=[reply([]), reply([])]) as send:
+                check_segments(extract(str(paths[0])), self.glossary, client=self.client(), workers=1, checkpoint_origin='source.pptx')
+            self.assertEqual(send.call_count, 2)
+            with patch('backend.llm.client._urlopen', side_effect=[reply([])]) as send:
+                _, stats = check_segments(extract(str(paths[1])), self.glossary, client=self.client(), workers=1, checkpoint_origin='source.pptx')
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(stats['resumed_segments'], 1)
+            self.assertEqual(stats['model_status'], 'complete')
+
+    def test_repaired_word_draft_keeps_review_after_the_affected_neighborhood(self):
+        from backend.references import ReferenceIndex
+        from backend.task_resume import activate
+
+        originals=Document()
+        draft=Document()
+        for position in range(24):
+            originals.add_paragraph(f'关于实验样品的原始记录 {position}')
+            draft.add_paragraph(f'Sample description {position}')
+        originals.save(self.source)
+        path=self.root/'word-review.docx'
+        draft.save(path)
+        segments=extract(str(path))
+        repaired=segments[3]
+        references=ReferenceIndex([str(self.source)],self.glossary,{str(path):str(self.source)})
+        requests=[]
+
+        def send(request,**kwargs):
+            prompt=json.loads(request.data)['messages'][-1]['content']
+            requests.append(prompt.split('【待审校段落】\n',1)[1].split('\n',1)[0])
+            return reply([])
+
+        with activate('resume-word-neighborhood'),patch('backend.llm.client._urlopen',side_effect=send):
+            # Populate the previous preview's ordinal-based request keys.
+            check_segments([segment for segment in segments if segment is not repaired],self.glossary,
+                client=self.client(),workers=1,references=references,checkpoint_origin=str(self.source))
+            self.assertEqual(len(requests),23)
+            requests.clear()
+            _,stats=check_segments(segments,self.glossary,client=self.client(),workers=1,references=references,
+                checkpoint_origin=str(self.source),repaired_locations={repaired.locator})
+        self.assertEqual(requests,[segment.text for segment in segments[:12]])
+        self.assertEqual(stats['resumed_segments'],12)
+        self.assertEqual(stats['model_status'],'complete')
+
+    def test_previous_preview_draft_survives_a_changed_review_policy(self):
+        from backend import checkpoints,document_resume
+        from backend.task_resume import activate
+
+        options={'kind':'translate_review','_checkpoint_session':'earlier-preview',
+                 '_automatic_combined':True,'_client':self.client()}
+        context={'files':'verified-source'}
+        current_policy=checkpoints.policy
+
+        def earlier_policy(stage):
+            return checkpoints.PREVIEW_BEFORE_SCOPED_REVIEW.get(stage) or current_policy(stage)
+
+        with activate(options['_checkpoint_session']):
+            with patch('backend.checkpoints.policy',side_effect=earlier_policy), \
+                    patch('backend.document_resume.policy',side_effect=earlier_policy):
+                previous=document_resume.open_progress(self.source,options,context)
+                output={'path':str(self.source),'translation_complete':False}
+                document_resume.remember_stage(previous,'translated',output)
+            resumed=document_resume.open_progress(self.source,options,context)
+            self.assertEqual(document_resume.saved_stage(resumed,'translated')['output'],output)
+
     def test_history_restores_settings_but_never_credentials(self):
         from backend import history
         data={'kind':'translate_review','paths':[str(self.source)],'references':[],
@@ -465,7 +564,9 @@ class CheckpointTests(unittest.TestCase):
         with patch('backend.llm.client._urlopen',side_effect=responses):first=run('first-attempt',self.client())
         self.assertEqual(first['result']['stats']['model_status'],'partial')
         self.assertTrue(first['result']['outputs'][0]['auto_exported'])
-        with patch('backend.llm.client._urlopen',return_value=reply([])) as send:second=run('resume-attempt',self.client())
+        with patch('backend.llm.client._urlopen',return_value=reply([])) as send, \
+                patch('backend.workflow.translate_file',side_effect=AssertionError('Do not replay completed translation')):
+            second=run('resume-attempt',self.client())
         self.assertEqual(send.call_count,1)
         self.assertEqual(second['result']['outputs'][0]['resumed_segments'],2)
         self.assertEqual(second['result']['stats']['resumed_segments'],1)
@@ -473,6 +574,152 @@ class CheckpointTests(unittest.TestCase):
         self.assertNotEqual(first['result']['outputs'][0]['path'],second['result']['outputs'][0]['path'])
         self.assertEqual(self.source.read_bytes(),before)
         self.assertEqual(len(list((self.root/'output').glob('*.docx'))),2)
+
+    def test_combined_resume_repairs_only_remaining_text_in_the_saved_draft(self):
+        from backend import history, workflow
+        def run(job_id, options):
+            job={'id':job_id,'kind':'translate_review','status':'running','percent':0,'error':'','cancel':threading.Event()}
+            client=self.client();client._transport.cooldown=0
+            with patch('backend.workflow.store.load_glossary',return_value=self.glossary):
+                workflow.run(job,{**options,'_client':client})
+            return job
+        def first_reply(request,**kwargs):
+            prompt=json.loads(request.data)['messages'][-1]['content']
+            if '【待审校段落】' in prompt:
+                return reply([])
+            if '【待译原文】\n亮度500尼特' in prompt:
+                return reply({'translation':'Brightness 500 nits'})
+            return reply({'translation':'支持图像处理'})
+        ppt=self.root/'fixture.pptx';deck=Presentation()
+        for text in ('亮度500尼特','支持图像处理'):
+            slide=deck.slides.add_slide(deck.slide_layouts[6])
+            slide.shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(1)).text=text
+        deck.save(ppt)
+        for source in (self.source,ppt):
+            with self.subTest(source=source.suffix),patch('backend.workflow.review_pptx',return_value=([],[])):
+                before=source.read_bytes();ident='first'+source.suffix
+                options={'kind':'translate_review','paths':[str(source)],'references':[],
+                         'output_dir':str(self.root/'output'),'combined_output':'final','workers':1}
+                with patch('backend.llm.client._urlopen',side_effect=first_reply):first=run(ident,options)
+                self.assertTrue(first['result']['outputs'][0]['draft_pending'])
+                self.assertEqual(first['result']['stats']['judged'],1)
+                calls=[]
+                def resume_reply(request,**kwargs):
+                    prompt=json.loads(request.data)['messages'][-1]['content']
+                    if '【待审校段落】' in prompt:
+                        calls.append(('review',prompt.split('【待审校段落】\n',1)[1].split('\n',1)[0]))
+                        return reply([])
+                    calls.append(('translate',json.loads(prompt)['待译原文']))
+                    return reply({'translation':'Supports image processing'})
+                with patch('backend.workflow.translate_file',side_effect=AssertionError('Do not rebuild the source draft')), \
+                        patch('backend.llm.client._urlopen',side_effect=resume_reply):
+                    second=run('resume'+source.suffix,history.resume_options(ident))
+                self.assertEqual(second['status'],'complete',second.get('error'))
+                expected=[('translate','支持图像处理')]
+                if source==self.source:expected.append(('review','Brightness 500 nits'))
+                self.assertEqual(calls,expected+[('review','Supports image processing')])
+                output=second['result']['outputs'][0]
+                self.assertEqual(output['translated'],2)
+                self.assertFalse(any('待核对' in w['reason'] for w in output['warnings']))
+                final=output['path']
+                self.assertEqual([segment.text for segment in extract(final) if segment.editable],
+                    ['Brightness 500 nits','Supports image processing'])
+                if source==ppt:
+                    partial=first['result']['outputs'][0]['path']
+                    with ZipFile(partial) as previous, ZipFile(final) as current:
+                        self.assertEqual(previous.read('ppt/slides/slide1.xml'),current.read('ppt/slides/slide1.xml'))
+                self.assertEqual(source.read_bytes(),before)
+
+    def test_dual_output_keeps_each_repair_and_only_retries_a_missing_initial_save(self):
+        translations={'亮度500尼特':'Brightness 500 nits','支持图像处理':'Supports image processing',
+                      '支持信号备份':'Supports signal backup'}
+        document=Document(self.source)
+        document.add_paragraph('支持信号备份');document.save(self.source)
+        ppt=self.root/'dual.pptx';deck=Presentation()
+        for text in translations:
+            slide=deck.slides.add_slide(deck.slide_layouts[6])
+            slide.shapes.add_textbox(Inches(1),Inches(1),Inches(6),Inches(1)).text=text
+        deck.save(ppt)
+        for source in (self.source,ppt):
+            with self.subTest(format=source.suffix),patch('backend.workflow.review_pptx',return_value=([],[])):
+                self.check_dual_resume(source,translations)
+
+    def check_dual_resume(self, source, translations):
+        from backend import history, workflow
+        before=source.read_bytes()
+        options={'kind':'translate_review','paths':[str(source)],'references':[],
+                 'output_dir':str(self.root/'output'),'combined_output':'both','workers':1}
+
+        def run(ident, opts, *, failing=()):
+            job={'id':ident+source.suffix,'kind':'translate_review','status':'running','percent':0,'error':'','cancel':threading.Event()}
+            client=self.client();client._transport.cooldown=0
+            calls=[]
+            def send(request,**_):
+                prompt=json.loads(request.data)['messages'][-1]['content']
+                if '【待审校段落】' in prompt:
+                    text=prompt.split('【待审校段落】\n',1)[1].split('\n',1)[0]
+                    calls.append(('review',text))
+                    return reply([{'kind':'term','found':'Brightness','suggested':'Luminance','reason':'标准术语'}]
+                                 if text=='Brightness 500 nits' else [])
+                text=(json.loads(prompt)['待译原文'] if prompt.startswith('{') else
+                      prompt.split('【待译原文】\n',1)[1].split('\n【',1)[0])
+                calls.append(('translate',text))
+                if text in failing:raise TimeoutError()
+                return reply({'translation':translations[text]})
+            with patch('backend.workflow.store.load_glossary',return_value=self.glossary), \
+                    patch('backend.llm.client._urlopen',side_effect=send):
+                workflow.run(job,{**opts,'_client':client})
+            return job,calls
+
+        first,_=run('dual-first',options,failing=('支持图像处理','支持信号备份'))
+        self.assertEqual(first['status'],'partial')
+        second,_=run('dual-first-resume',history.resume_options(first['id']),failing=('支持信号备份',))
+        self.assertEqual(second['result']['outputs'][0]['untranslated'],1)
+        with patch('backend.workflow.publish_translation_copy',side_effect=OSError('Synthetic save failure')):
+            third,calls=run('dual-second-resume',history.resume_options(second['id']))
+        self.assertEqual([text for stage,text in calls if stage=='translate'],['支持信号备份'])
+        output=third['result']['outputs'][0];final=Path(output['path']);final_bytes=final.read_bytes()
+        self.assertTrue(output['initial_pending']);self.assertTrue(third['can_resume'])
+        self.assertEqual(output['translated'],3)
+        self.assertEqual([segment.text for segment in extract(final) if segment.editable],
+                         ['Luminance 500 nits','Supports image processing','Supports signal backup'])
+
+        fourth,calls=run('dual-only-initial',history.resume_options(third['id']))
+        repaired=fourth['result']['outputs'][0]
+        self.assertEqual(calls,[])
+        self.assertEqual(fourth['status'],'complete');self.assertFalse(fourth['can_resume'])
+        self.assertEqual(repaired['path'],str(final));self.assertEqual(final.read_bytes(),final_bytes)
+        self.assertEqual([segment.text for segment in extract(repaired['translation_path']) if segment.editable],
+                         list(translations.values()))
+        self.assertEqual(repaired['resumed_segments'],3)
+        self.assertFalse(any('待核对' in w['reason'] or '初稿尚未交付' in w['reason'] for w in repaired['warnings']))
+        self.assertEqual(history.record(fourth['id'])['counts']['replaced'],fourth['result']['automatic_summary']['applied'])
+        self.assertEqual(source.read_bytes(),before)
+
+    def test_dual_output_reuses_published_initial_while_finishing_proofreading(self):
+        from backend import history, workflow
+
+        def run(ident, opts):
+            job={'id':ident,'kind':'translate_review','status':'running','percent':0,'error':'','cancel':threading.Event()}
+            with patch('backend.workflow.store.load_glossary',return_value=self.glossary):
+                workflow.run(job,{**opts,'_client':self.client()})
+            return job
+
+        options={'kind':'translate_review','paths':[str(self.source)],'references':[],
+                 'output_dir':str(self.root/'output'),'combined_output':'both','workers':1}
+        responses=[reply({'translation':'Brightness 500 nits'}),reply({'translation':'Supports image processing'}),
+                   reply([]),http.client.IncompleteRead(b'')]
+        with patch('backend.llm.client._urlopen',side_effect=responses):
+            first=run('dual-review-first',options)
+        self.assertEqual(first['status'],'partial')
+        initial=first['result']['outputs'][0]['translation_path']
+        self.assertTrue(Path(initial).is_file())
+        with patch('backend.llm.client._urlopen',side_effect=[reply([])]) as send, \
+                patch('backend.workflow.publish_translation_copy',side_effect=AssertionError('Initial already saved')):
+            resumed=run('dual-review-resumed',history.resume_options(first['id']))
+        self.assertEqual(resumed['status'],'complete')
+        self.assertEqual(send.call_count,1)
+        self.assertEqual(resumed['result']['outputs'][0]['translation_path'],initial)
 
     def test_swapping_reference_pairs_invalidates_cache_but_new_draft_path_does_not(self):
         from backend.checkpoints import context_identity

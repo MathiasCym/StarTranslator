@@ -342,6 +342,25 @@ class VisualTests(unittest.TestCase):
         self.assertEqual([i['slide'] for i in issues],[1]);self.assertEqual(len(calls),3)
         with ZipFile(out) as archive:self.assertIsNone(archive.testzip())
 
+    def test_resume_reuses_only_successful_checks_with_the_same_page_evidence(self):
+        from backend.task_resume import activate
+        from backend.llm.client import LLMRequestFailed
+        deck,source=self.deck(2);out=self.folder/'resume.pptx';save_office(source,deck,out,[])
+        client=LLMClient(provider='intranet',api_key='');audit={}
+        clean={'reviewed':True,'issues':[]}
+        with activate('visual-resume'),patch.object(visual,'render_pages',side_effect=self.renderer):
+            with patch.object(client,'chat_images_json',side_effect=[LLMRequestFailed('模型响应超时',failure_kind='response_timeout'),clean]) as send:
+                issues,_=visual.review_pptx(source,out,deck,[],{},client,audit=audit)
+            self.assertEqual(send.call_count,2)
+            self.assertEqual(audit['image_pages'],1)
+            self.assertEqual([issue['slide'] for issue in issues],[1])
+            with patch.object(client,'chat_images_json',side_effect=[clean]) as send:
+                issues,_=visual.review_pptx(source,out,deck,[],{},client,audit=audit)
+            self.assertEqual(send.call_count,1)
+            self.assertTrue(send.call_args.args[0].startswith('第 1 页'))
+            self.assertFalse(issues)
+            self.assertEqual(audit['image_pages'],2)
+
     def test_worse_visual_repairs_keep_the_best_complete_file(self):
         deck,source=self.deck(1);out=self.folder/'out.pptx';save_office(source,deck,out,[])
         original=out.read_bytes();sid=deck.slides[0].shapes[0].shape_id;count=[0]

@@ -121,7 +121,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(result[1]['translation'],'source 2');self.assertIn('不能视为翻译完成',result[1]['reason'])
         summary=interruption_summary([{'source':'a','review_items':[{'locator':'1','service_unavailable':True},{'locator':'2','service_unavailable':True}]},
             {'source':'b','review_items':[{'locator':'1','reason':'content validation'}]}])
-        self.assertEqual(summary['pending'],2);self.assertIn('尚未进入正常校对',summary['message'])
+        self.assertEqual(summary['pending'],2);self.assertIn('待补译',summary['message'])
 
 
 class SharedAdapterTests(unittest.TestCase):
@@ -439,7 +439,7 @@ class SharedAdapterTests(unittest.TestCase):
                 self.assertTrue(job['result']['connection_interrupted'])
                 self.assertEqual(job['result']['outputs'],[])
                 self.assertNotIn('report',job['result'])
-                self.assertIn('模型连接中断',job['message']);self.assertEqual(path.read_bytes(),before)
+                self.assertIn('模型请求未完成',job['message']);self.assertEqual(path.read_bytes(),before)
 
     def test_every_document_target_uses_bounded_transport_recovery_before_proofreading(self):
         # This suite injects transport faults; native/PDF image fidelity has its

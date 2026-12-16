@@ -34,13 +34,16 @@ class ReferenceIndex:
         indexes = {path: {s.locator: s.text for s in values} for path, values in self.by_path.items()}
         return {seg.id: indexes.get(self.pairs.get(os.path.abspath(seg.file_path), ''), {}).get(seg.locator, '') for seg in segments}
 
-    def context(self, segment, ordinal=0):
+    def context(self, segment, ordinal=0, *, prefer_locator=False):
         related = concepts(segment.text, self.glossary)
         tokens = set(re.findall(r'[a-z0-9]{3,}', segment.text.lower()))
         selected = []
         paired = self.by_path.get(self.pairs.get(os.path.abspath(segment.file_path), ''))
         if paired:
-            exact = next((s for s in paired if s.locator == segment.locator), None)
+            index = next((i for i,s in enumerate(paired) if s.locator == segment.locator), None)
+            exact = paired[index] if index is not None else None
+            if prefer_locator and index is not None:
+                ordinal = index
             if segment.slide:
                 selected = [s for s in paired if s.slide == segment.slide][:100]
             elif ordinal < len(paired):

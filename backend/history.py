@@ -78,8 +78,8 @@ def finish(job, data):
         row['automatic_combined']=bool(result.get('automatic_combined'))
         if row['automatic_combined']:
             row['automatic_summary']=result.get('automatic_summary',{})
+            row['counts']['replaced']=sum(item.get('corrected',0) for item in outputs)
         row['awaiting_confirmation'] = bool(row['drafts']) and not row['automatic_combined']
-        if row['automatic_combined']:row['counts']['replaced']=sum(item.get('replaced',0) for item in row.get('exports',[]))
         row['processing_status'] = job['status']
         processing = row['counts'].get('review_processing_status', row['counts'].get('model_status'))
         if row['status'] == 'complete' and (row['errors'] or processing in ('partial', 'unavailable', 'cancelled','not_started')):

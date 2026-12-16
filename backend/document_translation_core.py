@@ -68,7 +68,7 @@ def interruption_summary(outputs):
     pending={(output.get('source') or output.get('path'),item.get('locator'))
              for output in outputs for item in output.get('review_items',[]) if item.get('service_unavailable')}
     if not pending:return None
-    return {'pending':len(pending),'message':f'模型连接中断，仍有 {len(pending)} 处未完成翻译；已完成译文与断点已保留。请恢复连接后从断点继续，这些位置尚未进入正常校对。'}
+    return {'pending':len(pending),'message':f'模型请求未完成，仍有 {len(pending)} 处待补译。已保留可用译文和断点，可稍后继续。'}
 
 
 def publish_new_file(temporary,target,guard):

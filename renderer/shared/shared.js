@@ -155,7 +155,7 @@ function renderDetail() {
   const remaining=(report?.findings||[]).filter(f=>f.source!=='translation'&&!f.applied&&f.review_status!=='superseded').length
   const reviewGuide=report?`<div class="review-guide"><div><strong>${remaining?`有 ${remaining} 项校对建议供你确认`:'查看本次检查报告'}</strong><p class="hint">${remaining?'建议不会自动应用，请查看原因与上下文后选择采纳、编辑或保留译文。':'查看检查范围、提示和已采用的修改；需要保存时请使用报告中的保存按钮。'}</p></div><button id="jumpToReview" class="primary">${remaining?'查看并处理建议':'查看校对报告'}</button></div>`:''
   const automaticLabel=result.translation_engine==='offline'?'离线校对':'高精度翻译'
-  const automatic=result.automatic_combined?`<p class="hint">${automaticLabel}已自动应用 ${result.automatic_summary?.applied||0} 处修改${(result.outputs||[]).some(o=>o.auto_exported)?'并保存最终文件':''}。${(result.outputs||[]).some(o=>o.needs_review)?'未解决的位置列在下方，请结合原稿核对。':'可直接查看原译对照或下载文件。'}</p>`:''
+  const automatic=result.automatic_combined?`<p class="hint">${automaticLabel}已自动应用 ${result.automatic_summary?.applied||0} 处修改${(result.outputs||[]).some(o=>o.auto_exported)?'并保存最终文件':''}。${(result.outputs||[]).some(o=>o.initial_pending)?'初稿尚未交付，可继续任务补交。':(result.outputs||[]).some(o=>o.needs_review)?'未解决的位置列在下方，请结合原稿核对。':'可直接查看原译对照或下载文件。'}</p>`:''
   $('results').innerHTML=`<p class="error">${esc([job.error,result.transport_interruption?.message,...(result.errors||[]).map(e=>(e.path?e.path+'：':'')+e.error)].filter(Boolean).join('\n'))}</p>${automatic}${reviewGuide}${outputs}${reportHtml}${downloadMarkup(job)}`
   $('results').querySelectorAll('[data-compare]').forEach(b=>b.onclick=async()=>{try{comparisonBase=`/shared/jobs/${job.id}/comparison/${b.dataset.compare}`;comparison=await api(comparisonBase);openComparison()}catch(e){showError(e)}})
   if(!report) return

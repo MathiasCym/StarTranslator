@@ -77,6 +77,28 @@ class TaskResumeTests(unittest.TestCase):
                 retried=Model(model=model.model)
                 again=self.run_job(history.resume_options(resumed['id']),retried)
                 self.assertEqual(again['status'],'failed');self.assertEqual(retried.calls,[])
+
+    def test_explicit_resume_leaves_delivered_files_out_of_the_worklist(self):
+        path=self.doc()
+        another=path.with_name('second.docx');another.write_bytes(path.read_bytes())
+        options=self.options(path);options['paths'].append(str(another))
+        translate=workflow.translate_file
+        def interrupted(source,*args,**kwargs):
+            if source==str(another):raise ValueError('Synthetic failure before starting the second file')
+            return translate(source,*args,**kwargs)
+        with patch('backend.workflow.translate_file',side_effect=interrupted):
+            first=self.run_job(options,Model())
+        self.assertEqual(first['status'],'partial')
+        self.assertEqual(len(first['result']['outputs']),1)
+        first_output=first['result']['outputs'][0]['path']
+        first_bytes=Path(first_output).read_bytes()
+        with patch('backend.workflow.translate_file',wraps=translate) as remaining:
+            resumed=self.run_job(history.resume_options(first['id']),Model())
+        self.assertEqual(resumed['status'],'complete')
+        self.assertEqual([call.args[0] for call in remaining.call_args_list],[str(another)])
+        self.assertEqual(resumed['result']['outputs'][0]['path'],first_output)
+        self.assertEqual(resumed['result']['outputs'][0]['resumed_segments'],len(PAIRS))
+        self.assertEqual(Path(first_output).read_bytes(),first_bytes)
     def test_legacy_model_mismatch_is_explained_without_stealing_other_model_results(self):
         from backend.translation import translate_file,Cancelled
         from backend.task_resume import activate

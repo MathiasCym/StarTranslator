@@ -56,7 +56,7 @@ def _describe_unreviewed(unreviewed):
 
 def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
                    references=None, cancel=None, on_finding=None, workers=3, expect_english=False, checkpoint_origin=None,
-                   aligned_sources=None):
+                   aligned_sources=None, repaired_locations=None):
     from ..parameter_notation import is_fixed_pptx_parameter
     checked = [s for s in segments if s.source not in ('image','group') and s.text.strip()
                and not is_fixed_pptx_parameter(s)]
@@ -83,8 +83,10 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
         from ..glossary.technical_usage import english_guidance
         client = client or LLMClient()
         from ..checkpoints import open_checkpoint
+        from ..review_format import hints
         from .judge import _clean_hits
         checkpoints = {}
+        legacy_checkpoints = {}
         for segment in checked:
             if segment.file_path in checkpoints: continue
             same_file = [s for s in checked if s.file_path==segment.file_path]
@@ -93,25 +95,40 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
                 aligned = [(s.locator,aligned_sources.get(s.id,'')) for s in same_file]
             elif references and hasattr(references,'aligned_text'):
                 aligned = [(s.locator,references.aligned_text(s)) for s in same_file]
-            identity = {'schema':'format-terminology','source':checkpoint_origin or segment.file_path or segment.file,
+            identity = {'schema':'format-terminology','source':checkpoint_origin or segment.file_path or segment.file}
+            checkpoints[segment.file_path] = open_checkpoint('review', {**identity, 'schema':'format-terminology-request'},
+                glossary,references,client,reference_path=segment.file_path)
+            legacy_identity = {**identity,
                 'segments':[(s.locator,s.text,s.source,s.layout) for s in same_file],
                 'aligned':aligned}
-            checkpoints[segment.file_path] = open_checkpoint('review',identity,glossary,references,client,reference_path=segment.file_path)
-        def cached_review(seg):
+            legacy_checkpoints[segment.file_path] = open_checkpoint('review',legacy_identity,
+                glossary,references,client,reference_path=segment.file_path)
+        def cached_review(seg,key,prior_key=None):
             checkpoint = checkpoints[seg.file_path]
-            value = checkpoint.get([seg.locator,seg.text]) if checkpoint else None
+            value = checkpoint.get(key) if checkpoint else None
+            if value is None and checkpoint and prior_key is not None:
+                value = checkpoint.get(prior_key)
+                if isinstance(value,dict) and value.get('complete') is True and isinstance(value.get('hits'),list):
+                    checkpoint.put(key,value)
             if isinstance(value,dict) and value.get('complete') is True and isinstance(value.get('hits'),list):
                 checkpoint.used()
                 return _clean_hits(value['hits'],seg.text),False
-        def remember_review(seg,value):
+            legacy = legacy_checkpoints[seg.file_path]
+            value = legacy.get([seg.locator,seg.text]) if legacy else None
+            if isinstance(value,dict) and value.get('complete') is True and isinstance(value.get('hits'),list):
+                checkpoint.put(key,value)
+                checkpoint.used()
+                return _clean_hits(value['hits'],seg.text),False
+        def remember_review(seg,key,value):
             checkpoint = checkpoints[seg.file_path]
             if checkpoint and not isinstance(value,Exception) and not value[1]:
-                checkpoint.put([seg.locator,seg.text],{'complete':True,'hits':value[0]})
+                checkpoint.put(key,{'complete':True,'hits':value[0]})
         stats['model_status'] = 'complete'
         file_counts = {}
         unreviewed = []
-        def review_reference(seg, ordinal):
-            reference = references.context(seg,ordinal) if references else ''
+        def review_reference(seg, ordinal, *, stable=False):
+            reference = references.context(seg,ordinal,prefer_locator=True) if stable else (
+                references.context(seg,ordinal) if references else '')
             original=(aligned_sources or {}).get(seg.id,'')
             if original:
                 reference += '\n【已对齐的中文原文】\n' + original
@@ -120,15 +137,14 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
             usage=english_guidance(original,seg.text)
             if usage:
                 reference += '\n【按词义区分的术语说明】\n'+usage
-            reference += '\n' + page_context.prompt(seg)
+            reference += '\n' + page_context.prompt(seg,include_ids=False)
             advice = consistency_by_segment.get(seg.id, [])
             if advice:
                 reference += '\n【全文用语统一建议；仅供风格参考，不代表原写法错误】\n' + '\n'.join(f'{f.found_text} → {f.suggested}' for f in advice[:6])[:1800]
             return reference
-        def review_one(seg, ordinal):
-            value = _judge_with_retry(seg,glossary,client,review_reference(seg,ordinal),
-                rules_by_segment.get(seg.id, []),cancel)
-            remember_review(seg,value)
+        def review_one(seg, key, reference, rule_hits):
+            value = _judge_with_retry(seg,glossary,client,reference,rule_hits,cancel)
+            remember_review(seg,key,value)
             return value
         # Build page flow caches before threads start; only the merger writes findings.
         for seg in checked: page_context.prompt(seg)
@@ -136,20 +152,35 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
         for finding in findings:
             if finding.method == 'rule': rules_by_segment.setdefault(finding.segment_id, []).append(finding)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='star-review') as pool:
-            pending = {}
+            pending, restored = {}, {}
+            repaired_before = 0
             for seg in checked:
                 ordinal = file_counts.get(seg.file_path,0)
                 file_counts[seg.file_path] = ordinal + 1
-                cached = cached_review(seg)
+                stable = repaired_locations is not None and references is not None and seg.slide is None
+                reference=review_reference(seg,ordinal,stable=stable)
+                rule_hits=rules_by_segment.get(seg.id,[])
+                # The verdict depends on this segment's actual review context,
+                # not on unrelated paragraphs elsewhere in the draft.
+                key=[seg.locator,seg.text,reference,hints(seg),[(f.found_text,f.suggested) for f in rule_hits]]
+                prior_key = None
+                if repaired_locations and seg.locator in repaired_locations:
+                    repaired_before += 1
+                elif stable:
+                    previous_reference=review_reference(seg,ordinal-repaired_before)
+                    if previous_reference!=reference:
+                        prior_key=[seg.locator,seg.text,previous_reference,*key[3:]]
+                cached = cached_review(seg,key,prior_key)
                 if cached is not None:
-                    from concurrent.futures import Future
-                    future=Future();future.set_result(cached)
+                    restored[seg.id]=cached
                 else:
                     # Concurrency overlaps independent, fully contextualized
                     # reviews; quality does not depend on a batched model reply.
-                    future=pool.submit(review_one,seg,ordinal)
-                pending[seg.id]=future
-            for index,seg in enumerate(checked):
+                    pending[seg.id]=pool.submit(review_one,seg,key,reference,rule_hits)
+            completed_requests=0
+            if progress and restored:
+                progress(0,len(pending),'已载入完成的校对结果，正在检查剩余位置' if pending else '已载入完成的校对结果')
+            for seg in checked:
                 if cancel and cancel.is_set():
                     for future in pending.values(): future.cancel()
                     stats['model_status'] = 'cancelled'
@@ -157,7 +188,7 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
                     break
                 new_hits = []
                 try:
-                    hits, truncated = pending[seg.id].result()
+                    hits, truncated = restored[seg.id] if seg.id in restored else pending[seg.id].result()
                     stats['judged'] += 1
                     file_judged[seg.file_path] = file_judged.get(seg.file_path, 0) + 1
                     if truncated:
@@ -187,12 +218,17 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
                     stats['errors'] += 1
                     incomplete_files.add(seg.file_path)
                     unreviewed.append(seg)
-                    stats['warnings'].append(
-                        f'{seg.file} 有 1 段未能完成模型复核（{error}），已跳过，请人工复核该段。')
+                    failure_kind=getattr(error,'failure_kind',None)
+                    if failure_kind:
+                        message=f'{seg.file}：{error}'
+                        if message not in stats['warnings']:stats['warnings'].append(message)
+                    else:
+                        stats['warnings'].append(f'{seg.file} 有 1 段未能完成模型复核（{error}）。')
                 if on_finding and new_hits:
                     on_finding([f.to_dict() for f in new_hits])
-                if progress:
-                    progress(index+1,len(checked),'模型复核中')
+                if progress and seg.id in pending:
+                    completed_requests+=1
+                    progress(completed_requests,len(pending),'模型复核中')
         if stats['model_status'] == 'complete':
             stats['unreviewed'] = len(unreviewed)
             if stats['judged'] == 0 and stats['errors']:

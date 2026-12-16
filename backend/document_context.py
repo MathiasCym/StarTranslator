@@ -89,9 +89,10 @@ class DocumentContext:
     def cache_key(self, segment, piece):
         return (segment.file_path, segment.slide if segment.slide is not None else segment.para, self.object_name(segment), piece)
 
-    def prompt(self, segment):
+    def prompt(self, segment, *, include_ids=True):
         page = self.neighbors(segment)
-        lines = [f'{item.id} [{item.locator}]: {item.text}' for item in page]
+        lines = [f'{item.id} [{item.locator}]: {item.text}' if include_ids else
+                 f'[{item.locator}]: {item.text}' for item in page]
         context = '\n'.join(lines)
         if len(context) > 14000:
             position = next((i for i, item in enumerate(page) if item.id == segment.id), 0)

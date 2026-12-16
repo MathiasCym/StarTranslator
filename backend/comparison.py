@@ -90,6 +90,20 @@ def safe_create(*args, **kwargs):
         return None
 
 
+def restore(value, source, output):
+    """Give a resumed draft its own comparison record."""
+    if not value:
+        return None
+    try:
+        value = {**value, 'id':uuid.uuid4().hex, 'output_name':Path(output).name,
+            'output_path':str(output), 'output_changed':False}
+        snapshot_source(value,source)
+        store.atomic_json(folder() / (value['id'] + '.json'),value)
+        return value['id']
+    except (OSError, ValueError):
+        return None
+
+
 def read(comparison_id):
     if not isinstance(comparison_id, str) or len(comparison_id) != 32 or any(c not in '0123456789abcdef' for c in comparison_id):
         raise ValueError('对照记录不存在')

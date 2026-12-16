@@ -461,7 +461,7 @@ function reviewCompletionState(report, job) {
   const errors = [...new Set([job?.error, ...(report.errors || []).map(e => e.error)].filter(Boolean))]
   const transportPending = report.transport_interruption?.pending || job?.result?.transport_interruption?.pending ||
     (job?.result?.outputs || state.outputs || []).reduce((n,o) => n + (o.review_items || []).filter(item => item.service_unavailable).length,0)
-  if (transportPending) errors.unshift(`模型连接中断，${transportPending} 处尚未完成翻译；请恢复连接后从断点继续。已完成译文保留，这些位置不是普通校对建议。`)
+  if (transportPending) errors.unshift(`模型请求未完成，仍有 ${transportPending} 处待补译。已保留可用译文和断点，可稍后继续。`)
   if (stats.errors) errors.push(`${stats.errors} 段未能完成模型检查，已保留完成部分。`)
   if (stats.truncated) errors.push(`${stats.truncated} 段模型响应被截断，检查尚未完成。`)
   if (unreviewed && !stats.errors) errors.push(`${unreviewed} 段尚未完成模型检查。`)
@@ -485,7 +485,7 @@ function renderCheckCompletion() {
   $('completionIssue').hidden = !errors.length
   $('completionIssue').textContent = errors.join('；')
   $('completionExportLog').hidden = !interrupted
-  $('reviewCompleteTitle').textContent = cancelled ? `${label}已取消` : transportPending ? '模型连接中断 · 翻译尚未完成' : notStarted ? '文件已保留 · 校对尚未开始' : interrupted ? `${label}已结束 · 部分检查未完成` : manualPending ? `${label}处理完成 · ${manualPending} 处待人工核对` : `${label}完成`
+  $('reviewCompleteTitle').textContent = cancelled ? `${label}已取消` : transportPending ? '还有内容待补译' : notStarted ? '文件已保留 · 校对尚未开始' : interrupted ? `${label}已结束 · 部分检查未完成` : manualPending ? `${label}处理完成 · ${manualPending} 处待人工核对` : `${label}完成`
   $('reviewCompleteNotice').textContent = cancelled ? '已保留完成部分。' : interrupted ? '可用文件和已完成部分已保留，未完成原因见下方；可查看报告并保存当前文件。' : untranslated ? `仍有 ${untranslated} 处未译中文，可继续补译或在报告中填写英文；已完成内容和当前文件均保留。` : manualPending ? `自动处理已结束，${manualPending} 处内容需要人工确认，具体位置和原因已列在报告中；可以继续保存文件。` : s.model_status === 'not_requested' ? '术语检查已完成，打开报告查看并处理建议。' : '本次审校已完成，建议由你确认后应用。'
   if (reverseOutput && untranslated && !cancelled && !interrupted) $('reviewCompleteNotice').textContent = `仍有 ${untranslated} 处英文未完成翻译，可继续补译或在报告中填写中文；当前文件和完成部分已保留。`
   if (reverseOutput && s.model_status === 'not_requested') $('reviewCompleteNotice').textContent = '已读取中文文档。当前关闭深度审校，尚未执行中文语义检查。'
@@ -658,6 +658,7 @@ function showTranslation(result, cancelled) {
   const pending = result.outputs.some(r => r.needs_review)
   const combined = result.outputs.some(r => r.auto_reviewed)
   const savedPendingDraft = result.outputs.some(r => r.draft_pending)
+  const initialPending = result.outputs.some(r => r.initial_pending)
   const resumable = state.job?.can_resume === true
   const untranslated = result.outputs.reduce((n, output) => n + (output.untranslated || 0), 0)
   $('translationFace').src = cancelled || !result.outputs.length ? 'assets/sad.png' : 'assets/happy.png'
@@ -668,7 +669,7 @@ function showTranslation(result, cancelled) {
     const finalSaved=result.outputs.every(o=>o.auto_exported)&&!result.errors.length
     const label = result.translation_engine === 'offline' ? '离线翻译并校对' : '高精度翻译'
     $('translationTitle').textContent=!finalSaved?`${label}未全部保存 · 可用译稿已保留`:resumable?`${label}已保存`:`${label}完成`
-    const remaining=untranslated?`仍有 ${untranslated} 处正文未译，可继续补译。`:resumable?'部分检查尚未完成，可继续检查。':pending?'版式和审校提示可在下方查看。':''
+    const remaining=untranslated?`仍有 ${untranslated} 处正文未译，可继续补译。`:initialPending?'初稿尚未交付，可继续补交。':resumable?'部分检查尚未完成，可继续检查。':pending?'版式和审校提示可在下方查看。':''
     $('translationNotice').textContent=finalSaved?`最终文件已保存，已自动应用 ${result.automatic_summary?.applied||0} 处修改。`+remaining:'可打开已保留的文件，查看下方原因。'
   }
   if (result.delivery_deferred && !cancelled) {
@@ -693,7 +694,7 @@ function showTranslation(result, cancelled) {
   $('translationExportLog').hidden = !result.errors.length
   $('translationResume').hidden = !resumable
   $('translationResume').textContent = savedPendingDraft ? '继续补译' : result.delivery_deferred ? '继续任务' : !cancelled && result.automatic_combined && result.outputs.length && result.outputs.every(o=>o.auto_exported) ?
-    (untranslated ? '继续补译' : '继续检查') : '从断点继续'
+    (untranslated ? '继续补译' : initialPending ? '补交初稿' : '继续检查') : '从断点继续'
   $('translationErrors').hidden = !result.errors.length
   $('reviewTranslation').disabled = !result.outputs.length
   $('reviewTranslation').textContent = combined ? '再次校对' : '继续校对译文'
