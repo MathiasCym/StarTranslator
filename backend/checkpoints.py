@@ -13,6 +13,15 @@ from functools import lru_cache
 from pathlib import Path
 from .glossary.store import data_dir
 
+# Preserve explicit resumes across the Japanese prompt update. Previously
+# verified translations remain usable and new requests receive the new style.
+SHIPPED_255 = {
+    'document-progress': '17d91f4b28aa35f1f50f9a7d706c2c042caa73ee18e0570ef729de101db3238e',
+    'translation-multi': '8185ec283a98fb556b469b5d2669989464ae228c94cb5981d1d710f925724d9b',
+    'review-multi': '30b812fc1789bc0f6fa56e3f80c601cf6eb91373e94dc9b1fb742fde0d5484f4',
+    'terminology-review': '4f79773d3dd271ed2fd518735abb4a8030b34b6f4a2298da99d25acf3ee97d2f',
+}
+
 # Exact predecessor scopes for explicit 2.5.4 resumes. Transport changes
 # must not discard paragraph, terminology or PDF decisions already validated.
 SHIPPED_254 = {
@@ -33,6 +42,8 @@ SHIPPED_254 = {
 PREVIEW_BEFORE_SCOPED_REVIEW = {
     'document-progress': '6f2f3377f615564f045d5b81a447dce19ae3a41f9990c56426d7ef63d25ff7b9',
     'review': '6b6cc50d3288d462d908df7eeb80f74150e085f4c20c7fd60910aee86bcca7c7',
+    'translation-multi': SHIPPED_255['translation-multi'],
+    'review-multi': SHIPPED_255['review-multi'],
 }
 
 # Read from the verified original 2.4.1 payload, not inferred from display tags.
@@ -162,6 +173,7 @@ def policy(stage):
     else:
         names += (['translation.py', 'translation_policy.py', 'translation_batch.py', 'translation_residual.py', 'replacer/styled_text.py', 'extract/office.py', 'replacer/pptx_package.py']
                   if stage == 'translation' else ['matcher/__init__.py', 'matcher/judge.py', 'matcher/batch.py'])
+    if stage=='translation-multi':names.append('japanese_style.py')
     # Checkout line endings must not change the meaning of a resumable policy.
     return digest([hashlib.sha256((Path(__file__).parent/name).read_bytes().replace(b'\r\n',b'\n')).hexdigest() for name in names])
 
@@ -197,13 +209,16 @@ class Checkpoint:
                     db.execute('INSERT OR REPLACE INTO checkpoint_scopes VALUES (?,?)',(self.scope,str(identity.get('source',''))))
                 rows = db.execute('SELECT item_key,value FROM checkpoints WHERE scope=? AND stage=?', (self.scope,stage)).fetchall()
                 if identity.get('task_session') is not None:
-                    for shipped in (PREVIEW_BEFORE_SCOPED_REVIEW, SHIPPED_254, PREVIEW_BEFORE_BOUNDARY_REPAIR, PREVIEW_BEFORE_QUANTITY_REVIEW,
+                    for shipped in (SHIPPED_255, PREVIEW_BEFORE_SCOPED_REVIEW, SHIPPED_254, PREVIEW_BEFORE_BOUNDARY_REPAIR, PREVIEW_BEFORE_QUANTITY_REVIEW,
                                     SHIPPED_249, SHIPPED_248, SHIPPED_247, SHIPPED_246, SHIPPED_245, SHIPPED_244, SHIPPED_241):
                         if stage not in shipped:
                             continue
                         legacy_input=identity
-                        if stage=='document-progress' and shipped is PREVIEW_BEFORE_SCOPED_REVIEW and identity.get('review_policy')==policy('review'):
-                            legacy_input={**identity,'review_policy':shipped['review']}
+                        if stage=='document-progress':
+                            nested_policies=(('translation_policy','translation-multi'),
+                                             ('review_policy','review-multi'),('review_policy','review'))
+                            legacy_input={**identity, **{key:shipped[name] for key,name in nested_policies
+                                          if name in shipped and identity.get(key)==policy(name)}}
                         legacy=digest({'policy':shipped[stage],'input':legacy_input})
                         known={key for key,_ in rows}
                         rows.extend((key,value) for key,value in db.execute(

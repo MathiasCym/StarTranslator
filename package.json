@@ -1,6 +1,6 @@
 {
   "name": "startranslator",
-  "version": "2.5.5",
+  "version": "2.5.6",
   "description": "星译官 —— 中英技术文档翻译与审校工作台",
   "author": {
     "name": "MathiasCym"
@@ -81,7 +81,9 @@
       "icon": "build/icon.ico",
       "signAndEditExecutable": false,
       "signtoolOptions": {
-        "signingHashAlgorithms": ["sha256"]
+        "signingHashAlgorithms": [
+          "sha256"
+        ]
       }
     },
     "nsis": {

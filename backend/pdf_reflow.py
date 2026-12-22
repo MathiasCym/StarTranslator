@@ -1,13 +1,12 @@
-"""Conservative text-layer recovery for PDF-to-Word only.
-
-Position-based extraction is evidence for missing spaces, never a replacement
-for the original text: it may omit characters or legitimate existing spaces.
-"""
+"""Recover PDF text and logical paragraphs for the Word export."""
 import re
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from statistics import median
+from math import hypot
 from .text_integrity import IDENTIFIERS
 
+REFLOW_VERSION = 'logical-paragraphs-1'
 
 def compact(text):
     return re.sub(r'\s+', '', text)
@@ -83,53 +82,188 @@ def join_link_wraps(text, uris):
 class Block:
     text: str
     kind: str = 'body'
+    anchors: tuple = ()
 
 
 FOOTER = re.compile(r'^[-–—]\s*\d+\s*[-–—]$')
 TOC = re.compile(r'\.{4,}|…{2,}|·{4,}')
-HEADING = re.compile(r'^(?:\d+(?:\.\d+){0,4}[.、]?\s*\D|[一二三四五六七八九十]+[、.])')
+LIST_ITEM = re.compile(r'^(?:\d{1,3}[.)、](?!\d)|[•●▪◦]|[一二三四五六七八九十]+[、.])\s*\S')
+SENTENCE_END = re.compile(r'[。！？.!?](?:\[\d+\])*[”」』"\')\]]?$')
+CJK = re.compile(r'[\u3400-\u9fff\u3040-\u30ff]')
+EAST_ASIAN = re.compile(r'[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]')
 
 
-def page_blocks(text, repeated_headers=()):
-    """Separate headings/TOC/references without splitting wrapped body clauses."""
+@dataclass(frozen=True)
+class LinePosition:
+    x: float
+    y: float
+    size: float
+    bold: bool
+    table_row: bool = False
+
+
+def line_positions(page, text, layout=''):
+    """Match original lines to PDF baselines without using geometry to reorder text."""
+    fragments = []
+    def visit(value, cm, tm, font, size):
+        value = compact(value)
+        if not value or not font:
+            return
+        x = tm[4]*cm[0]+tm[5]*cm[2]+cm[4]
+        y = tm[4]*cm[1]+tm[5]*cm[3]+cm[5]
+        size = abs(size)*hypot(tm[0]*cm[0]+tm[1]*cm[2], tm[0]*cm[1]+tm[1]*cm[3])
+        bold = bool(re.search(r'bold|black|demi|heavy', str(font.get('/BaseFont','')), re.I))
+        if fragments and abs(fragments[-1][1].y-y)<1 and x>=fragments[-1][1].x:
+            words, previous = fragments[-1]
+            fragments[-1] = (words+value, LinePosition(previous.x, previous.y, max(previous.size,size), previous.bold and bold))
+        else:
+            fragments.append((value, LinePosition(x,y,size,bold)))
+    try:
+        page.extract_text(visitor_text=visit)
+    except Exception:
+        return [None]*len(text.splitlines())
+    candidates = defaultdict(deque)
+    for value, position in fragments:
+        candidates[value].append(position)
+    # Multiple large, internal horizontal gaps indicate a row of separate
+    # fields. Match it to the original text before using that evidence.
+    layout_lines = layout.splitlines()
+    boundaries = [tuple(m.end() for m in re.finditer(r'(?<=\S) {6,}(?=\S)',line))
+                  for line in layout_lines]
+    rows = {compact(line) for i,line in enumerate(layout_lines)
+            if len(boundaries[i])>=2 and any(
+                sum(any(abs(x-y)<=2 for y in neighbor) for x in boundaries[i])>=2
+                for neighbor in boundaries[max(0,i-1):i]+boundaries[i+1:i+2])}
+    positions = []
+    for line in text.splitlines():
+        key = compact(line)
+        position = candidates[key].popleft() if candidates[key] else None
+        if position and key in rows:
+            position = LinePosition(position.x,position.y,position.size,position.bold,True)
+        positions.append(position)
+    return positions
+
+
+def join_lines(left, right):
+    """Remove a physical line break while keeping source characters and technical tokens."""
+    if not left:return right
+    if not right:return left
+    adjacent = left[-1]+right[0]
+    if (left.endswith(('-', '‐')) and right[0].isalnum()) or (
+            CJK.search(adjacent) and not re.search(r'[a-zA-Z0-9]',adjacent)):
+        return left+right
+    return left+' '+right
+
+
+def printed_page_number(page, text, positions, number, total):
+    """Recognize a printed page counter at a physical page margin."""
     lines = text.splitlines()
-    blocks, current, kind = [], [], 'body'
+    if not lines:return None
+    for index,line in enumerate(lines):
+        location = positions[index]
+        if location is None:
+            continue
+        label = re.fullmatch(r'\s*Page\s+'+str(number)+r'\s*/\s*'+str(total)+r'\s*',line,re.I)
+        bare = index in {0,len(lines)-1} and re.fullmatch(r'\s*[-–—]?\s*'+str(number)+r'\s*[-–—]?\s*',line)
+        if not (label or bare):continue
+        height = float(page.mediabox.height)
+        bottom = float(page.mediabox.bottom)
+        if min(abs(location.y-bottom),abs(bottom+height-location.y)) < height*.1:
+            return index
+    return None
+
+
+def page_blocks(text, repeated_headers=(), positions=None):
+    """Recover logical paragraphs from verified layout boundaries, not PDF line wraps."""
+    lines = text.splitlines()
+    if positions is None:
+        positions = [None]*len(lines)
+    body_sizes = [p.size for p in positions if p and p.size>0 and not p.bold]
+    body_size = median(body_sizes) if body_sizes else 11
+    gaps = [abs(a.y-b.y) for a,b in zip(positions,positions[1:])
+            if a and b and abs(a.x-b.x)<body_size and body_size*.8<abs(a.y-b.y)<body_size*2]
+    line_gap = median(gaps) if gaps else body_size*1.3
+    lengths = sorted(len(compact(line)) for line in lines if len(compact(line))>=12)
+    full_length = lengths[int((len(lengths)-1)*.8)] if lengths else 60
+    blocks, current, kind = [], '', 'body'
+    previous = None
+    previous_line = ''
     def flush():
-        nonlocal current
-        value = '\n'.join(current).strip()
-        if value: blocks.append(Block(value, kind))
-        current = []
+        nonlocal current, kind
+        if current:blocks.append(Block(current,kind))
+        current,kind = '', 'body'
     for index, raw in enumerate(lines):
         line = raw.strip()
-        if not line: flush(); kind = 'body'; continue
-        key = compact(line)
-        special = ('header' if key in repeated_headers and index < 4 else
-            'footer' if FOOTER.fullmatch(line) else
-            'toc' if TOC.search(line) else
-            'heading' if len(line) <= 75 and (key in {'目录','摘要','参考资料','参考文献'} or
-                HEADING.match(line) and not re.fullmatch(r'[\d\s./-]+',line)
-                and not re.search(r'[，。；！？,;!?]', line)) else None)
+        position = positions[index]
+        if not line:
+            flush();previous=None;previous_line='';continue
+        key=compact(line)
+        heading = len(line)<=75 and (key in {'目录','摘要','参考资料','参考文献'} or
+            position and (position.size>body_size*1.2 or position.bold) and not SENTENCE_END.search(line))
+        special = ('header' if key in repeated_headers and index<4 else
+            'footer' if FOOTER.fullmatch(line) else 'toc' if TOC.search(line) else
+            'row' if position and position.table_row else
+            'heading' if heading else None)
         if special:
-            flush(); blocks.append(Block(line, special)); kind = 'body'; continue
-        if re.match(r'^\[\d+\]', line):
-            flush(); kind = 'reference'
-        elif kind != 'reference' and current and re.search(r'[。！？](?:\[\d+\])*[”」"]?$', current[-1]):
-            flush(); kind = 'body'
-        current.append(line)
+            flush();blocks.append(Block(line,special))
+        else:
+            reference = bool(re.match(r'^\[\d+\]',line))
+            list_item = bool(LIST_ITEM.match(line))
+            gap = previous and position and abs(previous.y-position.y)>line_gap*1.23
+            indent = previous and position and position.x-previous.x>body_size*.8
+            short_sentence = SENTENCE_END.search(previous_line) and len(compact(previous_line))<full_length*.8
+            continued = previous_line and not SENTENCE_END.search(previous_line) and re.match(r'^[a-z]',line)
+            if reference or list_item or (current and kind!='reference' and
+                    (short_sentence or (gap or indent) and not continued)):
+                flush()
+            if reference:kind='reference'
+            elif list_item:kind='list'
+            current=join_lines(current,line)
+        previous,previous_line=position,line
     flush()
     return blocks
 
 
-def extract_page(page):
+def continues_paragraph(left, right, left_page, right_page, left_positions, right_positions):
+    """Join cross-page sentence continuations with explicit textual evidence."""
+    if left.kind!='body' or right.kind!='body' or SENTENCE_END.search(left.text):
+        return False
+    if left.text.endswith((':','：')):
+        return False
+    end = left_positions[-1] if left_positions else None
+    start = right_positions[0] if right_positions else None
+    if not end or not start:
+        return False
+    # Independent pages (such as slides or cards) often contain short labels
+    # without punctuation. Only join a paragraph that reaches the page bottom.
+    if end.y-float(left_page.mediabox.bottom)>float(left_page.mediabox.height)*.25:
+        return False
+    if float(right_page.mediabox.top)-start.y>float(right_page.mediabox.height)*.25:
+        return False
+    return bool(re.match(r'^[a-z]',right.text) or
+                EAST_ASIAN.search(left.text[-1:]) and EAST_ASIAN.search(right.text[:1]) or
+                left.text.endswith((',', '，', '、', '-', '‐')))
+
+
+def plain_text_page(page):
+    """Only merge across a page when no separately preserved objects intervene."""
+    try:
+        return not page.get('/Annots') and not page.images.keys()
+    except Exception:
+        return False
+
+
+def extract_page(page, *, with_layout=False):
     plain = page.extract_text() or ''
-    if not plain.strip(): return plain
+    if not plain.strip(): return (plain,'') if with_layout else plain
     try:
         positioned = page.extract_text(extraction_mode='layout', layout_mode_space_vertically=False) or ''
     except Exception:
         # Position recovery is optional; plain text remains the authoritative
         # fallback for unsupported fonts/operators or broken positioning data.
-        return plain
-    return restore_spaces(plain, positioned)
+        return (plain,'') if with_layout else plain
+    restored = restore_spaces(plain, positioned)
+    return (restored,positioned) if with_layout else restored
 
 
 def fit_contents(document, paragraphs):

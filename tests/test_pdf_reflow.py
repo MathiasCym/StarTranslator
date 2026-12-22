@@ -67,9 +67,9 @@ class PdfReflowTests(unittest.TestCase):
         text='COSM 客户项目调研报告\n- 20 -\n参考资料\n[30] COSM. A title\nhttps://example.test/original\n[31] COSM. Another title'
         blocks=page_blocks(text,{compact('COSM 客户项目调研报告')})
         self.assertEqual([b.kind for b in blocks],['header','footer','heading','reference','reference'])
-        self.assertIn('\nhttps://example.test/original',blocks[3].text)
+        self.assertIn(' https://example.test/original',blocks[3].text)
         wrapped='主屏直径为87英尺，\n整体画布为12Kx10K。'
-        self.assertEqual([b.text for b in page_blocks(wrapped)],[wrapped])
+        self.assertEqual([b.text for b in page_blocks(wrapped)],[wrapped.replace('\n','')])
         self.assertEqual([b.kind for b in page_blocks('目录\n摘要........3\n1. 项目........4')],['heading','toc','toc'])
         self.assertEqual([b.kind for b in page_blocks('2026.08.24')],['body'])
 
@@ -80,6 +80,65 @@ class PdfReflowTests(unittest.TestCase):
         output=self.root/'out.docx';document.save(output)
         self.assertEqual(compact(''.join(p.text for p in Document(output).paragraphs)),compact(text))
         self.assertFalse(any('- 20 -' in p.text for _,p,*_ in document.paragraphs))
+
+    def test_positioned_document_reflows_paragraphs_and_cross_page_sentence(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+        from docx.oxml.ns import qn
+        source = self.root/'positioned.pdf'
+        writer = PdfWriter()
+        fonts = {}
+        for key, name in [('/F1','/Helvetica'),('/F2','/Helvetica-Bold')]:
+            fonts[NameObject(key)] = writer._add_object(DictionaryObject({
+                NameObject('/Type'):NameObject('/Font'), NameObject('/Subtype'):NameObject('/Type1'),
+                NameObject('/BaseFont'):NameObject(name)}))
+        def add_page(lines):
+            page = writer.add_blank_page(600,800)
+            page[NameObject('/Resources')] = DictionaryObject({NameObject('/Font'):DictionaryObject(fonts)})
+            content = DecodedStreamObject()
+            content.set_data('\n'.join(f'BT {font} {size} Tf 1 0 0 1 {x} {y} Tm ({text}) Tj ET'
+                for font,size,x,y,text in lines).encode('ascii'))
+            page[NameObject('/Contents')] = writer._add_object(content)
+        add_page([
+            ('/F1',11,300,30,'1'),('/F2',18,50,750,'Introduction'),
+            ('/F1',11,50,719,'This is a naturally wrapped paragraph with'),
+            ('/F1',11,50,705,'a complete sentence.'),
+            ('/F1',11,50,90,'The controller sends a signal to the'),
+        ])
+        add_page([
+            ('/F1',11,300,30,'2'),('/F1',11,50,755,'receiving card over Ethernet.'),
+            ('/F2',14,50,725,'Specifications'),
+            ('/F1',11,50,700,'1. Input bandwidth is 8Gbps'),
+            ('/F1',11,50,686,'2. Refresh rate is 60Hz'),
+        ])
+        writer.write(source)
+        document = pdf_document(source)
+        output = self.root/'reflow.docx'
+        document.save(output)
+        word = Document(output)
+        self.assertEqual([p.text for p in word.paragraphs],[
+            'Introduction','This is a naturally wrapped paragraph with a complete sentence.',
+            'The controller sends a signal to the receiving card over Ethernet.',
+            'Specifications','1. Input bandwidth is 8Gbps','2. Refresh rate is 60Hz'])
+        self.assertTrue(word.paragraphs[0].runs[0].bold)
+        self.assertTrue(word.paragraphs[3].runs[0].bold)
+        self.assertFalse(any(p.paragraph_format.page_break_before or '\n' in p.text for p in word.paragraphs))
+        anchors = list(word.element.iter(qn('w:bookmarkStart')))
+        self.assertEqual({a.get(qn('w:name')) for a in anchors},{'_StarPDFPage_1','_StarPDFPage_2'})
+        self.assertTrue(list(word.sections[0].footer._element.iter(qn('w:fldSimple'))))
+
+    def test_reflow_wraps_keep_korean_word_boundaries(self):
+        from backend.pdf_reflow import join_lines
+        self.assertEqual(join_lines('영상 처리','시스템'),'영상 처리 시스템')
+        self.assertEqual(join_lines('显示控制','系统'),'显示控制系统')
+
+    def test_aligned_table_rows_do_not_become_running_prose(self):
+        from backend.pdf_reflow import LinePosition
+        text = 'Model Resolution Network\nKS20C 1920x1080 1G\nVX1000 3840x2160 10G'
+        positions = [LinePosition(30,700-i*14,11,False,True) for i in range(3)]
+        blocks = page_blocks(text,positions=positions)
+        self.assertEqual([b.text for b in blocks],text.splitlines())
+        self.assertEqual([b.kind for b in blocks],['row']*3)
 
     def test_existing_english_title_is_preserved_when_whole_rewrite_is_rejected(self):
         # Deliberately keep the old whole-page shape: fallback also has to work

@@ -80,6 +80,40 @@ class DocumentLanguageTests(unittest.TestCase):
   for value in (None,{},'x','en-US>en-US','en-US>fr-FR'):
    with self.assertRaises(ValueError):languages.pair(value)
 
+ def test_japanese_report_and_ppt_use_consistent_prose_and_preserve_short_fields(self):
+  from docx import Document
+  from pptx import Presentation
+  from pptx.util import Inches
+  body='设备检测到异常时会发出告警。';plain='本装置は、異常を検知するとアラームを出す。'
+  polite='本装置は、異常を検知するとアラームを出します。'
+  sentences={body:plain,'信号状态':'信号状態'}
+  word=self.root/'运行报告.docx';document=Document()
+  document.add_paragraph(body);document.add_table(rows=1,cols=1).cell(0,0).text='信号状态';document.save(word)
+  ppt=self.root/'产品说明.pptx';deck=Presentation();slide=deck.slides.add_slide(deck.slide_layouts[6])
+  slide.shapes.add_textbox(Inches(1),Inches(1),Inches(6),Inches(1)).text=body
+  slide.shapes.add_table(1,1,Inches(1),Inches(3),Inches(3),Inches(1)).table.cell(0,0).text='信号状态';deck.save(ppt)
+
+  class RegisterModel(Model):
+   def chat_json(self,prompt,system='',**options):
+    payload=json.loads(prompt)
+    if '待译原文' not in payload:return super().chat_json(prompt,system,**options)
+    self.requests.append((payload,system))
+    translation=sentences[payload['待译原文']]
+    return {'translation':translation.replace('出す。','出します。') if 'です・ます調' in system else translation}
+
+  for source,register,marker in ((word,'plain','だ・である調'),(ppt,'polite','です・ます調')):
+   with self.subTest(source=source.suffix):
+    before=source.read_bytes();model=RegisterModel('')
+    result=documents.translate_file(str(source),Glossary([]),None,str(self.root/'output'),client=model,workers=1,direction='zh-CN>ja-JP')
+    self.assertEqual(result['japanese_register'],register)
+    self.assertEqual(result['untranslated'],0)
+    self.assertEqual(len(model.requests),2)
+    self.assertTrue(all(marker in system and '【日语文体】' in system for _,system in model.requests))
+    self.assertTrue(any(payload['待译原文']=='信号状态' and '不加句尾敬语' in system for payload,system in model.requests))
+    actual=[s.text for s in extract(result['path']) if s.editable]
+    self.assertEqual(actual,[polite if register=='polite' else plain,'信号状態'])
+    self.assertEqual(source.read_bytes(),before)
+
  def test_pptx_fixed_parameter_labels_keep_entire_original_text_format(self):
   from lxml import etree
   from pptx import Presentation
@@ -392,6 +426,9 @@ class DocumentLanguageTests(unittest.TestCase):
     self.assertTrue(output['auto_exported'],output)
     self.assertEqual(output['untranslated'],0);self.assertTrue(output['translation_complete'])
     self.assertIn(translation,'\n'.join(s.text for s in extract(output['path'])))
+    repair_prompts=[system for _,system in model.requests if system.startswith('补译一段')]
+    self.assertTrue(repair_prompts)
+    self.assertTrue(all(('【日语文体】' in system)==(target=='ja-JP') for system in repair_prompts))
     self.assertEqual(path.read_bytes(),before)
 
  def test_saved_ppt_audit_keeps_an_unchanged_repair_location_pending(self):

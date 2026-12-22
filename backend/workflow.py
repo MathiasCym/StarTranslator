@@ -765,6 +765,7 @@ def repair_pending_in_review(review,client,cancel,progress=None):
             candidates.append((finding,matches[0]))
     original_context=None
     original_segments={}
+    originals=[]
     if candidates and output.get('source'):
         from .document_context import DocumentContext
         try:
@@ -773,6 +774,10 @@ def repair_pending_in_review(review,client,cancel,progress=None):
             original_segments={segment.locator:segment for segment in originals}
         except Exception:
             logging.getLogger(__name__).warning('Original context unavailable for review-stage repair')
+    japanese_register=output.get('japanese_register')
+    if candidates and dst=='ja-JP' and not japanese_register:
+        from .japanese_style import document_register
+        japanese_register=document_register(output.get('source'),originals)
     for index,(finding,item) in enumerate(candidates):
         check_cancel(cancel)
         if progress:progress(index,len(candidates),'正在对未完成位置自动补译并复核')
@@ -785,7 +790,8 @@ def repair_pending_in_review(review,client,cancel,progress=None):
                 context+='\n'+ '\n'.join(s.text for s in original_context.neighbors(original))[:5000]
             previous=item.get('reason','')[:600]
             translated=''.join(piece if is_field(piece) or not any(c.isalpha() for c in text_languages.prose(piece))
-                else recover_paragraph(client,piece,src,dst,cancel,context=context,quality=quality,previous=previous)
+                else recover_paragraph(client,piece,src,dst,cancel,context=context,quality=quality,previous=previous,
+                    japanese_register=japanese_register)
                 for piece in translation_chunks(source_text,1500))
             content_validate(source_text,translated,src,dst,
                 allow_identical=quality.review_identical_formula(source_text,translated))

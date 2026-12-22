@@ -63,7 +63,7 @@ def preserve_address_boundaries(source,target):
     return target
 
 
-def recover_paragraph(client, source, src, dst, cancel, *, context='', quality=None, previous=''):
+def recover_paragraph(client, source, src, dst, cancel, *, context='', quality=None, previous='', japanese_register=None):
     """Translate an isolated missing paragraph."""
     from .multilingual_quality import LanguageReview
     from .translation_policy import ParagraphBoundaryError
@@ -83,6 +83,10 @@ def recover_paragraph(client, source, src, dst, cancel, *, context='', quality=N
         if mixed_english:terms+=text.glossary_context(source,catalog,'en-US',dst)
         if terms:payload['相关术语（仅作参考）']=terms
     korean='正文及普通术语只使用韩文；可用括号保留韩文专名的原拼写。' if dst=='ko' else ''
+    japanese=''
+    if dst=='ja-JP':
+        from .japanese_style import instruction
+        japanese=instruction(japanese_register)
     target=None
     rejected=None
     for attempt in range(2):
@@ -97,7 +101,7 @@ def recover_paragraph(client, source, src, dst, cancel, *, context='', quality=N
                        '文档可能夹杂其他语种，始终把当前片段的可读正文译为目标语言。引文题名与发布机构的说明文字也翻译，'
                        '保留引用编号、日期、文献类型标记和链接。术语仅在语境相符时使用。'
                        '如果提供了上次译文，只修正能够从原文确认的问题。专名拼写、连接标点或同义译法的偏好不需要重新改写。'
-                       '不得复制原语言正文，不添加上下文中的任何文字。'+korean+natural_writing(source)+'只返回 {"translation":"完整译文"}。',
+                       '不得复制原语言正文，不添加上下文中的任何文字。'+korean+natural_writing(source)+japanese+'只返回 {"translation":"完整译文"}。',
                 max_tokens=6000,**({'thinking':True} if attempt and getattr(client,'supports_thinking_mode',False) is True else {}))
             target=text.separate_link_punctuation(source,answer.get('translation')) if isinstance(answer,dict) else None
             if target is not None and target == rejected:
@@ -113,10 +117,11 @@ def recover_paragraph(client, source, src, dst, cancel, *, context='', quality=N
     raise ValueError(previous)
 
 
-def mapped(client,source,groups,reference,src,dst,cancel,context,mode,fixed_order=False,style_warnings=None,activity=None,quality=None,initial_target=None,on_verified=None):
+def mapped(client,source,groups,reference,src,dst,cancel,context,mode,fixed_order=False,style_warnings=None,activity=None,quality=None,initial_target=None,on_verified=None,*,japanese_register=None):
     from .multilingual_quality import script_positions
     target=initial_target if initial_target is not None else text.translate_piece(client,source,reference,src,dst,cancel,context=context,
-        humanize=text.natural_expression(source),mode=mode,activity=activity,quality=quality,source_scripts=script_positions(groups),terminology=False)
+        humanize=text.natural_expression(source),mode=mode,activity=activity,quality=quality,source_scripts=script_positions(groups),
+        terminology=False,japanese_register=japanese_register)
     content_validate(source,target,src,dst,allow_identical=bool(quality and quality.review_identical_formula(source,target)))
     if on_verified:on_verified(target)
     if target==source:
@@ -210,6 +215,10 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
         if activity:activity(phase,message,done,total)
     notify('preparing','正在读取原稿、文字样式与文件结构')
     before=store.fingerprint(path);segments=extract(path)
+    japanese_register=None
+    if dst=='ja-JP':
+        from .japanese_style import document_register
+        japanese_register=document_register(path,segments)
     document,paragraphs,_=open_office(path)
     if Path(path).suffix.lower()=='.pdf':
         labels={
@@ -313,10 +322,10 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
                         if initial is None and repair_error is not None:
                             activity('正在定点补译未通过的 Word 片段')
                             initial=recover_paragraph(request_client,piece,src,dst,cancel,context=context,
-                                quality=quality,previous=repair_error)
+                                quality=quality,previous=repair_error,japanese_register=japanese_register)
                         runs.extend(mapped(request_client,piece,sliced,reference,src,dst,cancel,context,mode,fixed,
                         style_warnings,activity,quality,
-                            initial_target=initial,on_verified=verified))
+                            initial_target=initial,on_verified=verified,japanese_register=japanese_register))
                 target=''.join(r['text'] for r in runs)
                 content_validate(source,target,src,dst,allow_identical=quality.review_identical_formula(source,target))
                 if not style_warnings:
@@ -454,6 +463,7 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
     if checkpoint and checkpoint.warning:warnings.append({'text':'','reason':checkpoint.warning})
     from .comparison import safe_create
     return {'path':str(destination),'source':os.path.abspath(path),'source_fingerprint':before,'direction':direction,
+        **({'japanese_register':japanese_register} if japanese_register else {}),
         'source_language':src,'target_language':dst,'translated':len(alignment),'total':total,'untranslated':len(pending),
         'partially_translated':partially_translated,
         'translation_complete':not pending and (image_review is None or image_review['status']=='complete'),'resumed_segments':checkpoint.resumed if checkpoint else 0,

@@ -17,11 +17,15 @@ def open_progress(path, data, context):
     direction = data.get('direction', 'zh-en')
     stage = 'offline-translation' if offline else {'zh-en':'translation', 'en-zh':'translation-zh'}.get(direction,'translation-multi')
     review_policy = {'zh-en':'review', 'en-zh':'review-zh'}.get(direction,'review-multi')
-    return Checkpoint('document-progress', {'source':str(Path(path).resolve()), 'context':context,
+    identity = {'source':str(Path(path).resolve()), 'context':context,
         'translation_policy':policy(stage), 'review_policy':policy(review_policy),
         'engine':data.get('translation_engine','online'),
         'kind':data['kind'], 'combined_output':data.get('combined_output','both'),
-        'automatic_combined':data.get('_automatic_combined',False)})
+        'automatic_combined':data.get('_automatic_combined',False)}
+    if Path(path).suffix.lower()=='.pdf':
+        from .pdf_reflow import REFLOW_VERSION
+        identity['pdf_reflow'] = REFLOW_VERSION
+    return Checkpoint('document-progress', identity)
 
 
 def saved_stage(progress, name):

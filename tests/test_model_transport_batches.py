@@ -520,22 +520,24 @@ class CheckpointTests(unittest.TestCase):
         from backend import checkpoints,document_resume
         from backend.task_resume import activate
 
-        options={'kind':'translate_review','_checkpoint_session':'earlier-preview',
-                 '_automatic_combined':True,'_client':self.client()}
         context={'files':'verified-source'}
         current_policy=checkpoints.policy
+        earlier_versions=(('zh-en',checkpoints.PREVIEW_BEFORE_SCOPED_REVIEW),('zh-CN>ja-JP',checkpoints.SHIPPED_255))
+        for direction,earlier in earlier_versions:
+            with self.subTest(direction=direction),activate(direction):
+                options={'kind':'translate_review','_checkpoint_session':direction,'direction':direction,
+                         '_automatic_combined':True,'_client':self.client()}
 
-        def earlier_policy(stage):
-            return checkpoints.PREVIEW_BEFORE_SCOPED_REVIEW.get(stage) or current_policy(stage)
+                def earlier_policy(stage):
+                    return earlier.get(stage) or current_policy(stage)
 
-        with activate(options['_checkpoint_session']):
-            with patch('backend.checkpoints.policy',side_effect=earlier_policy), \
-                    patch('backend.document_resume.policy',side_effect=earlier_policy):
-                previous=document_resume.open_progress(self.source,options,context)
-                output={'path':str(self.source),'translation_complete':False}
-                document_resume.remember_stage(previous,'translated',output)
-            resumed=document_resume.open_progress(self.source,options,context)
-            self.assertEqual(document_resume.saved_stage(resumed,'translated')['output'],output)
+                with patch('backend.checkpoints.policy',side_effect=earlier_policy), \
+                        patch('backend.document_resume.policy',side_effect=earlier_policy):
+                    previous=document_resume.open_progress(self.source,options,context)
+                    output={'path':str(self.source),'translation_complete':False}
+                    document_resume.remember_stage(previous,'translated',output)
+                resumed=document_resume.open_progress(self.source,options,context)
+                self.assertEqual(document_resume.saved_stage(resumed,'translated')['output'],output)
 
     def test_history_restores_settings_but_never_credentials(self):
         from backend import history

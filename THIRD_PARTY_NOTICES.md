@@ -15,4 +15,6 @@
 - Humanizer：MIT License，Copyright (c) 2025 Siqi Chen；完整许可位于 backend/skills/LICENSE.humanizer.txt。
 - rcedit：electron/rcedit 项目的构建工具，仅在开发和打包阶段使用；锁定现有已验证的工具摘要，不参与使用者的文档处理。
 
+日语文体规则参考 [Humanizer JA Editor](https://github.com/Eonshore/humanizer-ja-editor) 的保真原则及 [日本翻译联盟的日语翻译样式指南](https://www.jtf.jp/tips/styleguide) 的文体统一规则。软件使用自行编写的提示。
+
 参考文档中标明的其他项目用于设计和实现研究；其完整参考副本、使用者文档和研究诊断不上传到本仓库。

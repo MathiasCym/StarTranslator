@@ -85,7 +85,7 @@ class PdfResidualTests(unittest.TestCase):
     def test_physical_pdf_line_wraps_are_translated_together(self):
         source=self.pdf('主屏直径为87英尺，\n整体画布为12Kx10K。');before=store.fingerprint(source);model=Model()
         result=translate_file(source,self.g,None,client=model)
-        self.assertEqual(len(model.prompts),1);self.assertIn('87英尺，\n整体画布',model.prompts[0][0])
+        self.assertEqual(len(model.prompts),1);self.assertIn('87英尺，整体画布',model.prompts[0][0])
         self.assertEqual(result['untranslated'],0);self.assertEqual(Document(result['path']).paragraphs[0].text,model.text)
         self.assertEqual(before,store.fingerprint(source))
     def test_pdf_last_pass_repairs_partial_english_without_discarding_the_file(self):

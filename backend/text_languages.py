@@ -482,7 +482,7 @@ def validate(source, target, src, dst, *, allow_identical=False, document=False)
         raise ValueError('译文仍与原文相同，未完成所选语言的翻译。')
 
 
-def translate_piece(client, source, reference, src, dst, cancel, *, context='', humanize=False, activity=None, mode='faithful',quality=None,source_scripts=None,terminology=True,on_candidate=None,preserve_lines=False):
+def translate_piece(client, source, reference, src, dst, cancel, *, context='', humanize=False, activity=None, mode='faithful',quality=None,source_scripts=None,terminology=True,on_candidate=None,preserve_lines=False,japanese_register=None):
     from . import document_translation_policy as policy
     from .translation_policy import PARAGRAPH_INSTRUCTION, ParagraphBoundaryError
     combined_document=policy.automatic()
@@ -516,6 +516,9 @@ def translate_piece(client, source, reference, src, dst, cancel, *, context='', 
     if document_request:system+=PARAGRAPH_INSTRUCTION+policy.natural_writing(source)
     elif humanize:system+='\n'+humanizer_rules()
     else:system+='原文为单词或短词组时，只输出对应词语或词组，不扩写成解释、宣传语或完整长句。'
+    if dst=='ja-JP':
+        from .japanese_style import instruction
+        system+=instruction(japanese_register)
     review_system=(f'对照{LANGUAGES[src]}原文，严格复核{LANGUAGES[dst]}译文是否语义完整、语言正确且没有漏译。'+common+
         '检查单位、专业修饰词、品牌重复和限定范围。日文中的汉字不是未译中文，合理的品牌原拼写允许保留。'
         '语法所需的自然标点、正常的格变化、大小写及等价单位（如 Hz/Гц、mm/毫米）不算新增事实或错译；地址后用空格隔开的句点允许保留。'

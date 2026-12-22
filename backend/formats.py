@@ -359,7 +359,8 @@ def epub_document(path):
 
 def pdf_document(path):
     from pypdf import PdfReader
-    from .pdf_reflow import extract_page, page_blocks, compact, join_link_wraps, fit_contents
+    from .pdf_reflow import (extract_page, compact, join_link_wraps, fit_contents,
+        line_positions, printed_page_number, page_blocks, continues_paragraph, join_lines, plain_text_page, Block)
     from .pdf_links import mark_page, append_page_links, destinations
     from .pdf_images import append_images
     from collections import Counter
@@ -371,16 +372,57 @@ def pdf_document(path):
     document._star_reference_warnings=[]
     section=document.document.sections[0]
     section.page_width=Pt(595.3);section.page_height=Pt(841.9)
+    if reader.pages and all(float(item.mediabox.width)>float(item.mediabox.height) for item in reader.pages):
+        from docx.enum.section import WD_ORIENT
+        section.orientation=WD_ORIENT.LANDSCAPE
+        section.page_width,section.page_height=section.page_height,section.page_width
     section.top_margin=section.bottom_margin=Pt(48)
     section.left_margin=section.right_margin=Pt(48)
     missing, pages, contents = [], [], []
+    page_numbers = []
     for page, item in enumerate(reader.pages,1):
         stream = item.get_contents()
         if stream is not None and len(stream.get_data()) > MAX_TEXT: raise ValueError(f'PDF 第 {page} 页内容过大，请拆分处理。')
-        pages.append(extract_page(item))
-    headers=Counter(compact(line) for text in pages for line in text.splitlines()[:1] if 0<len(line.strip())<100)
+        text,layout = extract_page(item,with_layout=True)
+        text = join_link_wraps(text,destinations(reader,item)[0])
+        positions = line_positions(item,text,layout)
+        pages.append((text,positions))
+        page_numbers.append(printed_page_number(item,text,positions,page,len(reader.pages)))
+    # Sequential counters in the page margins must not become sentences in the
+    # translated body. Keep the original page bookmarks and let Word number its
+    # own reflowed pages.
+    if sum(index is not None for index in page_numbers)>=max(2,len(pages)*.6):
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        footer = section.footer.paragraphs[0]
+        footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        field = OxmlElement('w:fldSimple')
+        field.set(qn('w:instr'),'PAGE')
+        footer._p.append(field)
+        for i,index in enumerate(page_numbers):
+            if index is None:continue
+            text,positions=pages[i]
+            lines=text.splitlines();lines.pop(index);positions.pop(index)
+            pages[i]=('\n'.join(lines),positions)
+    headers=Counter(compact(line) for text,_ in pages for line in text.splitlines()[:1] if 0<len(line.strip())<100)
     repeated={line for line,n in headers.items() if n>1}
-    for page, (item,text) in enumerate(zip(reader.pages,pages),1):
+    blocks_by_page = [page_blocks(text,repeated,positions) for text,positions in pages]
+    for page,blocks in enumerate(blocks_by_page,1):
+        if blocks:
+            blocks[0]=Block(blocks[0].text,blocks[0].kind,(page,))
+    # Keep figures/annotations on their source page and do not merge through
+    # them. A continued sentence in ordinary text can span two page anchors.
+    for index in range(1,len(blocks_by_page)):
+        previous, current = blocks_by_page[index-1:index+1]
+        if not previous or not current or not continues_paragraph(previous[-1],current[0],
+                reader.pages[index-1],reader.pages[index],pages[index-1][1],pages[index][1]):
+            continue
+        if not all(plain_text_page(item) for item in reader.pages[index-1:index+1]):
+            continue
+        tail, head = previous[-1],current.pop(0)
+        previous[-1]=Block(join_lines(tail.text,head.text),tail.kind,tail.anchors+head.anchors)
+    for page, (item,(text,_),blocks) in enumerate(zip(reader.pages,pages,blocks_by_page),1):
         if not text.strip():
             missing.append(page)
             # Keep the original-page anchor without inserting an obsolete OCR
@@ -397,10 +439,8 @@ def pdf_document(path):
             for reason in failures:document.blocked.append((f'pdf/image/{page}',reason,'image',page,reason))
             append_page_links(document.document,reader,item)
             continue
-        first = True
-        text=join_link_wraps(text,destinations(reader,item)[0])
-        for block in page_blocks(text,repeated):
-            locator = f'body/{len(document.paragraphs)}'
+        for block in blocks:
+            locator = f'body/{len(document.document.element.body)-1}'
             from .word_references import printed_toc, warning
             value=printed_toc(block.text) if block.kind=='toc' else block.text
             if value!=block.text:
@@ -410,7 +450,6 @@ def pdf_document(path):
             # present in the output after separating them from translatable text.
             if paragraph is None:paragraph=document.document.add_paragraph(value)
             if paragraph is not None:
-                paragraph.paragraph_format.page_break_before = first and page > 1
                 paragraph.paragraph_format.space_after = Pt(6)
                 paragraph.runs[0].font.name = 'Arial'
                 if block.kind=='header':document._star_pdf_headers.add(locator)
@@ -419,9 +458,8 @@ def pdf_document(path):
                 if block.kind=='heading':
                     paragraph.runs[0].bold=True
                     paragraph.paragraph_format.keep_with_next=True
-                if first:
-                    mark_page(paragraph,page)
-                first = False
+                for anchor in block.anchors:
+                    mark_page(paragraph,anchor)
         _,failures=append_images(document.document,item,page)
         for index,reason in enumerate(failures):document.blocked.append((f'pdf/image/{page}/{index}',reason,'image',page,reason))
         # PDF annotations are not returned by extract_text(). Preserve their
@@ -430,12 +468,12 @@ def pdf_document(path):
         append_page_links(document.document,reader,item,visible_text=text)
     if not document.paragraphs and not getattr(document.document,'_star_pdf_images',[]): raise ValueError('PDF 未发现可读取的文字层，可能是扫描件。请先进行 OCR，或使用原始 Word / PPT 文档。')
     if missing: document.blocked.append(('pdf/scans','[无可读文字层的页面：'+','.join(map(str,missing))+']','image',None,'这些页面未计入正文翻译；保留的位图另行检查，复杂扫描版式与矢量轮廓文字需对照原 PDF。'))
-    document.blocked.append(('pdf/layout','[PDF 原始版式]','image',None,'PDF 文字与图片按原页归组重新排入 Word；图片中文独立识别与核验，未能安全处理的位置单独提示，复杂表格与原始版式不自动重建。'))
+    document.blocked.append(('pdf/layout','[PDF 原始版式]','image',None,'PDF 文字按自然段重新排入 Word，保留原页锚点及图片；图片文字独立识别与核验，复杂表格与原始版式不自动重建。'))
     def writer(destination,values):
         fit_contents(document.document,contents)
         document.document.save(str(destination))
     document.writer = writer
-    document.note = 'PDF 文字层按原页顺序输出为可编辑 Word，采用重新排版；原图像在所属页文字之后保留，图片中文独立识别、翻译并对照核验；原链接与页间跳转集中保留。不能安全覆盖的图片文字、复杂表格与无文字层页面会保留并提示。'
+    document.note = 'PDF 文字层按自然段重新排版为可编辑 Word，由 Word 自动分页；原图像在所属页文字之后保留，图片文字独立识别、翻译并对照核验；原页锚点及链接保留。不能安全覆盖的图片文字、复杂表格与无文字层页面会保留并提示。'
     return document
 
 

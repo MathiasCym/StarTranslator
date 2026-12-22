@@ -105,6 +105,14 @@ class LanguageTests(unittest.TestCase):
   if client.calls:self.assertNotIn('Humanizer',client.calls[0][1]['system'])
   else:self.assertEqual(job['result']['blocks'][0]['method'],'glossary')
 
+ def test_japanese_prose_uses_target_specific_style_without_an_extra_request(self):
+  for target in ('ja-JP','ko'):
+   with self.subTest(target=target):
+    client=Client([{'translation':SAMPLES[target]},OK]);job=self.run_job(SAMPLES['zh-CN'],'zh-CN',target,client)
+    self.assertTrue(job['result']['complete']);self.assertEqual(len(client.calls),2)
+    self.assertEqual('【日语文体】' in client.calls[0][1]['system'],target=='ja-JP')
+    self.assertNotIn('【日语文体】',client.calls[1][1]['system'])
+
  def test_code_blocks_and_inline_code_are_preserved_and_wrong_code_is_repaired(self):
   source='说明\n```python\nprint("中文")\n```\n结束'
   class CodeBlockClient:
