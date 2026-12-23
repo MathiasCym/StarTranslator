@@ -1,0 +1,52 @@
+name: Recover verified release upload
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Build and publish StarTranslator]
+    types: [completed]
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/recover-release.yml'
+      - '.github/scripts/recover-release.cjs'
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: startranslator-release-recovery
+  cancel-in-progress: false
+jobs:
+  recovery:
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure')
+    runs-on: windows-latest
+    timeout-minutes: 25
+    outputs:
+      published: ${{ steps.recover.outputs.published }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - id: recover
+        name: Recover the verified installer and missing release assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'recover-startranslator-release.cjs'
+          Copy-Item -LiteralPath .github/scripts/recover-release.cjs -Destination $script
+          node $script
+      - name: Preserve incremental verification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-validation
+          path: dist/qa/incremental/*.json
+          if-no-files-found: ignore
+  public-mirror:
+    needs: recovery
+    if: needs.recovery.outputs.published == 'true'
+    uses: ./.github/workflows/mirror.yml
+    secrets: inherit
