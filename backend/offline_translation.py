@@ -77,6 +77,20 @@ def _convert_chinese(text, config):
     return ''.join(parts)
 
 
+def aligned_chinese_runs(groups, target, src, dst):
+    """An exact match to the approved paragraph proves the local style split."""
+    config = offline_packs.CHINESE_CONVERSION.get((src, dst))
+    if not config:
+        return None
+    source = ''.join(group['text'] for group in groups)
+    if _convert_chinese(source, config) != target:
+        return None
+    runs = [{'id': group['id'], 'text': _convert_chinese(group['text'], config)} for group in groups]
+    if ''.join(run['text'] for run in runs) == target:
+        return runs
+    return None
+
+
 def translate(text, src, dst, paths, cancel):
     from collections import Counter
     from .translation import check_cancel
@@ -185,7 +199,7 @@ def translate_document(path, output_dir, direction, cancel, progress=None, activ
     warnings = [{'slide': None, 'text': '', 'reason': '已使用离线翻译，未运行模型术语审校或图像版式复核。'}]
     warnings += [{'slide': s.slide, 'text': s.text[:100], 'reason': s.not_editable_reason}
                  for s in segments if not s.editable]
-    if Path(path).suffix.lower() == '.pdf':
+    if Path(path).suffix.lower() == '.pdf' and not getattr(document, '_star_direct_pdf', False):
         warnings.append({'slide': None, 'text': '', 'reason': 'PDF 使用文字层，输出为可编辑 Word。图片内文字未翻译。'})
     changed, unchanged, pending, style_warnings = [], [], [], []
     for index, segment in enumerate(todo, 1):
@@ -200,7 +214,11 @@ def translate_document(path, output_dir, direction, cancel, progress=None, activ
                 except ValueError:
                     previous = None
             if not isinstance(previous, str):
-                target = translate(segment.text, src, dst, packs, cancel)
+                if getattr(document, '_star_direct_pdf', False):
+                    from .pdf_direct import translate_fields
+                    target = translate_fields(segment.text, lambda text: translate(text, src, dst, packs, cancel), dst)
+                else:
+                    target = translate(segment.text, src, dst, packs, cancel)
             else:
                 target = previous
                 checkpoint.used()
@@ -211,9 +229,8 @@ def translate_document(path, output_dir, direction, cancel, progress=None, activ
                 raise ValueError('离线引擎未转换该段。')
             else:
                 groups = style_groups(paragraph)
-                runs = [{'id': group['id'], 'text': _convert_chinese(group['text'], config)}
-                        for group in groups] if config else []
-                if not runs or ''.join(run['text'] for run in runs) != target:
+                runs = aligned_chinese_runs(groups, target, src, dst)
+                if not runs:
                     # If a phrase crosses style boundaries, retain the full-context conversion.
                     runs, uncertain = anchored_runs(target, groups)
                 else:
@@ -229,6 +246,9 @@ def translate_document(path, output_dir, direction, cancel, progress=None, activ
                 'source_text': segment.text, 'translation': paragraph.text, 'reason': str(error), 'retained_source': True})
         if progress:progress(index, len(todo))
     pending = ensure_coverage(todo, [*changed, *unchanged], pending, by_locator)
+    from .document_translation_core import finalize_document_text
+    style_warnings.extend(finalize_document_text(path,document,by_locator,segments,changed,
+        dst,None,checkpoint,cancel))
     translated = len(changed) + len(unchanged)
     from .multilingual_typography import apply as apply_typography
     apply_typography(document, paragraphs, set(changed), dst)
@@ -242,6 +262,7 @@ def translate_document(path, output_dir, direction, cancel, progress=None, activ
         with tempfile.TemporaryDirectory(prefix='star-offline-',dir=destination.parent) as folder:
             staged = Path(folder) / ('offline'+output_extension(path))
             save_office(path, document, staged, changed)
+            fitting += getattr(document, '_star_pdf_layout_warnings', [])
             def guard():
                 check_cancel(cancel)
                 if fingerprint(path) != before:

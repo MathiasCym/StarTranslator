@@ -1,6 +1,6 @@
 dialog#multilingualDialog { width:min(1100px,calc(100vw - 40px)); height:min(780px,calc(100dvh - 48px)); max-height:calc(100dvh - 48px); padding:20px; overflow:hidden; margin:auto; inset:0; }
 dialog#multilingualDialog[open] { display:flex; flex-direction:column; gap:12px; }
-#multilingualDialog .panel-head, #multilingualDialog > p { margin:0; flex:none; }
+#multilingualDialog > p { margin:0; flex:none; }
 .document-language-pair { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; }
 .task-flags { display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px; }
 .task-flags .check { white-space:nowrap; }

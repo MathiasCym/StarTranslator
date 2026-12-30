@@ -235,7 +235,8 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
             validate_labels(source,source,target)
     translation_system(translation_mode)
     notify('preparing','正在读取文档，记录原稿文字、样式与页面结构')
-    if Path(path).suffix.lower() != '.pptx': translation_mode = 'faithful'
+    from .document_translation_policy import document_mode
+    translation_mode = document_mode(path, translation_mode)
     validate_document_input(path)
     if Path(path).suffix.lower() == '.pptx':
         check_cancel(cancel)
@@ -243,6 +244,8 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
     before = fingerprint(path)
     segments = extract(path)
     document, paragraphs, _ = open_office(path)
+    from .pdf_direct import compression_hints
+    pdf_hints = compression_hints(path, translation_mode)
     by_locator = {loc: para for loc,para,*_ in paragraphs}
     todo = [s for s in segments if s.editable and contains_chinese(s.text)]
     blocked = [s for s in segments if not s.editable]
@@ -352,6 +355,7 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
             local_epoch=None
             check_cancel(cancel)
             context = references.context(seg, segments.index(seg)) if references else ''
+            context += pdf_hints.get(seg.locator, '')
             groups = prepared[seg.locator]
             processing(seg,'核对可用断点')
             from .translation_activity import RequestActivity
@@ -583,25 +587,32 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
                 'source_text':seg.text,'translation':current,
                 'reason':'该处仍有中文：'+(seg.not_editable_reason or '模型未完成补译，已保留内容。'),
                 'retained_source':True})
+    from .document_translation_core import finalize_document_text
+    text_warnings = finalize_document_text(path,document,by_locator,segments,changed,
+        'en-US',client,checkpoint,cancel,mode=translation_mode)
     untranslated = len(remaining)
     notify('layout','正在适配文字排版，协调同页字号、行距与局部强调')
     layout_adjustments,layout_warnings=fit_document(document,changed,original_layout) if is_pptx else ([],[])
     if Path(path).suffix.lower() == '.docx':
         from .replacer.word_layout import fit_word_tables
+        layout_warnings += text_warnings
         layout_adjustments += fit_word_tables(document)
     # Finish the whole document in private staging before choosing/publishing its name.
     with tempfile.TemporaryDirectory(prefix='star-translation-private-') as tmp:
         staged=Path(tmp)/('translated'+Path(path).suffix if is_pptx else 'translated'+__import__('backend.formats',fromlist=['output_extension']).output_extension(path))
         image_review=None;pdf_manifest=None;output_audit=None
-        if Path(path).suffix.lower()=='.pdf':
-            from .pdf_image_text import review_images
-            image_review=review_images(document,path,client,glossary,segments,
-                check_cancel=lambda:check_cancel(cancel),progress=lambda _,message,n,t:notify('image_text',message,n,t))
-            review_items.extend(image_review['issues'])
+        if Path(path).suffix.lower()=='.pdf' and staged.suffix != '.pdf':
+            from .pdf_direct import legacy_image_review
+            if legacy_image_review():
+                from .pdf_image_text import review_images
+                image_review=review_images(document,path,client,glossary,segments,
+                    check_cancel=lambda:check_cancel(cancel),progress=lambda _,message,n,t:notify('image_text',message,n,t))
+                review_items.extend(image_review['issues'])
             from .pdf_quality import manifest
             pdf_manifest=manifest(document.document)
         notify('layout','正在写入译文，保留原有图片、图表与对象位置')
         save_office(path,document,staged,changed)
+        layout_warnings += getattr(document, '_star_pdf_layout_warnings', [])
         reference_warnings=getattr(document,'_star_reference_warnings',[])
         layout_warnings+=reference_warnings
         if Path(path).suffix.lower()=='.docx':

@@ -83,6 +83,7 @@ class Block:
     text: str
     kind: str = 'body'
     anchors: tuple = ()
+    size: float = 0
 
 
 FOOTER = re.compile(r'^[-–—]\s*\d+\s*[-–—]$')
@@ -205,7 +206,7 @@ def page_blocks(text, repeated_headers=(), positions=None):
             'row' if position and position.table_row else
             'heading' if heading else None)
         if special:
-            flush();blocks.append(Block(line,special))
+            flush();blocks.append(Block(line,special,size=position.size if position else 0))
         else:
             reference = bool(re.match(r'^\[\d+\]',line))
             list_item = bool(LIST_ITEM.match(line))

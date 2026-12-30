@@ -360,6 +360,67 @@ class OfflineTranslationTests(unittest.TestCase):
                     else:
                         self.assertIsNone(output['translation_path'])
 
+    def test_aligned_offline_terms_fix_unlisted_mistranslations_and_keep_parameters(self):
+        glossary = Glossary([GlossaryEntry('网口','Ethernet port',priority=1),
+            GlossaryEntry('箱体','cabinet',priority=1,variants=['enclosure']),
+            GlossaryEntry('色域覆盖度','gamut coverage',priority=1),
+            GlossaryEntry('色域','color gamut',priority=1,variants=['colour gamut'],note='显示技术')])
+        originals=['LED箱体','色域覆盖度','网口','16×5Gbps网口','Typec/OPT/网口',
+                   '箱体','其他设备','色域校准','网口地址','箱体编号']
+        draft=['LED Boxes','Colour Overwrite','Net','16x5Gbps portal','Typec/OPT/Webport',
+               'enclosure','Net','Colour domain calibration','Network address','KS20C']
+        expected=['LED cabinet','gamut coverage','Ethernet port','16x5Gbps Ethernet port',
+                  'Typec/OPT/Ethernet port','enclosure','Net','color gamut calibration','Network address','KS20C']
+        for suffix in ('.pptx','.docx'):
+            folder=self.root/suffix[1:];folder.mkdir()
+            source=test_checkpoint_process.CheckpointProcessTests().source(folder,suffix,originals)
+            def fixture(text, *args):
+                if text in originals:
+                    return draft[originals.index(text)]
+                return '[ITEM_1] calibration' if text.endswith('校准') else 'unmatched'
+            with (patch('backend.workflow.store.load_glossary',return_value=glossary),
+                  patch('backend.offline_translation.translate',side_effect=fixture)):
+                result=self.result(workflow.start({'kind':'translate_review','paths':[str(source)],
+                    'direction':'zh-en','combined_output':'final','translation_engine':'offline'}))
+            output=result['outputs'][0]
+            self.assertEqual([s.text for s in extract(output['path']) if s.editable],expected)
+            self.assertEqual(result['automatic_summary']['applied'],6)
+
+    def test_confirmed_mistranslation_uses_source_label_scope(self):
+        from backend.matcher.rules import check_rules
+        from backend.models import Segment
+        glossary=Glossary([GlossaryEntry('技术标签','technical label',priority=1,
+            wrong_variants=['faulty tag'],machine_variants=['tag'])])
+        segments=[Segment(id=str(i),file='test.docx',file_path='test.docx',source='text',text=text,
+            locator='body/'+str(i),slide=None,para=i) for i,text in enumerate(
+                ["It's a faulty tag.",'Check the faulty tag.','faulty tag','tag'])]
+        originals={'0':'技术标签','1':'检查技术标签。','2':'其他标签','3':'其他标签'}
+        findings=check_rules(segments,glossary,aligned_sources=originals)
+        self.assertEqual([(f.segment_id,f.found_text,f.suggested) for f in findings],
+            [('0',"It's a faulty tag.",'technical label'),('1','faulty tag','technical label')])
+        self.assertEqual(check_rules(segments[-1:],glossary),[])
+
+    def test_offline_alignment_keeps_context_and_reports_unreliable_slots(self):
+        from backend.offline_terms import paired_terms
+        from backend.models import Segment
+        glossary = Glossary([GlossaryEntry('光学模组','optical module',priority=1),
+                             GlossaryEntry('周','week',priority=1),
+                             GlossaryEntry('场景','preset',priority=1)])
+        original=['光学模组已连接','光学模组运行正常','测试周期','场景']
+        current=['Vision block is connected','The vision block works','Test period','Scenario']
+        segments=[Segment(id=str(i),file='test.docx',file_path='test.docx',source='text',text=value,
+                          locator='body/'+str(i),slide=None,para=i) for i,value in enumerate(current)]
+        paired={s.id:word for s,word in zip(segments,original)}
+        def translate(source):
+            return '[ITEM_1] is connected' if source.endswith('已连接') else '[ITEM_1] working normally'
+        findings, pending=paired_terms(segments,paired,glossary,{},'zh-CN','en-US',[],translate)
+        self.assertEqual([(f.found_text,f.suggested) for f in findings],[('Vision block','optical module')])
+        self.assertEqual([item['locator'] for item in pending],['body/1'])
+        for invalid in ('is connected','[ITEM_1] [ITEM_1] is connected','[ITEM_2] is connected'):
+            findings,pending=paired_terms(segments[:1],paired,glossary,{},'zh-CN','en-US',[],lambda _:invalid)
+            self.assertFalse(findings)
+            self.assertEqual(len(pending),1)
+
     def test_combined_unifies_a_paired_short_label_in_word_ppt_and_pdf(self):
         glossary = Glossary([GlossaryEntry('场景','preset',priority=1)])
         fixture = test_checkpoint_process.CheckpointProcessTests().source

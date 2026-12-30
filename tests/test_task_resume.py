@@ -18,6 +18,9 @@ class Model(LLMClient):
         self.provider='compatible';self.base_url='http://127.0.0.1:1/v1';self.model=model;self.api_format='openai'
         self.calls=[];self.interrupt=cancel
     def chat_json(self,prompt,system='',**options):
+        from backend.replacer.word_layout import LAYOUT_REVIEW
+        if system == LAYOUT_REVIEW:
+            return {'items': []}
         if '复核' in system and '"ok"' in system:return {'ok':True,'issues':[]}
         if '待译原文' in prompt and prompt.startswith('{'):source=json.loads(prompt)['待译原文']
         else:source=prompt.split('【待译原文】\n')[-1].split('\n【需保留')[0].strip()

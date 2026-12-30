@@ -8,6 +8,38 @@ from pathlib import Path
 from .document_parallel import ordered_pages
 
 
+def finalize_document_text(path, document, paragraphs, segments, changed, target_language,
+                           client, checkpoint, cancel, *, alignment=(), word_plans=None, mode='faithful'):
+    """Finalize translated text on the document owner thread for every direction."""
+    from .name_consistency import normalize_document
+
+    normalize_document(paragraphs, changed, target_language, (s.text for s in segments))
+    warnings = []
+    if getattr(document, '_star_direct_pdf', False):
+        from .pdf_direct import restore_series
+        for locator in changed:
+            paragraph = paragraphs[locator]
+            restored = restore_series(document.values[locator], paragraph.text)
+            if restored != paragraph.text:
+                paragraph.text = restored
+        if mode == 'compressed' and client is not None:
+            from .pdf_direct import compact_to_fit
+            compact_to_fit(document, paragraphs, changed, target_language, client, cancel, checkpoint)
+    if Path(path).suffix.lower() == '.docx':
+        from .replacer.word_layout import correct_caption_levels, review_word_layout
+        sources = {s.locator: s for s in segments if s.editable}
+        plans = word_plans or {}
+        eligible = {loc: plans.get(loc, {}) for loc in changed if loc in sources}
+        if client is not None:
+            warnings.extend(review_word_layout(client, paragraphs, sources, eligible, checkpoint, cancel))
+        correct_caption_levels(document, paragraphs, sources, set(eligible), plans)
+    from .document_fonts import apply as apply_fonts
+    apply_fonts(path, document, changed)
+    for row in alignment:
+        row['translation'] = paragraphs[row['locator']].text
+    return warnings
+
+
 class IncompleteTranslation(Exception):
     """The resumable work is retained internally, without publishing a file."""
 
@@ -16,6 +48,20 @@ def verify_translation_delivery(path, direction, *, untranslated=0, audit=None, 
     """Reread the saved artifact. Only explicitly labelled drafts may contain untranslated text."""
     from .text_integrity import command_literal
     from .extract import extract
+
+    from .pdf_direct import selected as direct_pdf
+    from .image_translation import is_image
+    if is_image(path):
+        from PIL import Image
+        with Image.open(path) as image:
+            image.verify()
+        return
+    if direct_pdf(path):
+        # The PDF writer checks page integrity. Region-level warnings and pending
+        # translations are carried by the result, never a second text-equality gate.
+        from .pdf_direct import verify_delivery
+        verify_delivery(path, source)
+        return
 
     blocking = {'untranslated', 'chinese', 'text', 'image'}
     if not allow_incomplete and (untranslated or any(issue.get('kind') in blocking for issue in (audit or {}).get('issues', []))):
@@ -79,6 +125,35 @@ def publish_new_file(temporary,target,guard):
         guard()
         if Path(target).exists():raise ValueError('输出位置已有新文件，请重新选择位置；现有文件未覆盖。')
     replace_checked(temporary,target,checked)
+    if Path(target).suffix.lower() == '.pdf':
+        from .pdf_direct import track_output
+        track_output(target)
+
+
+def reconcile_preserved_fields(output, segments):
+    """Reconcile old drafts before retry or review, without counting unchanged fields as translations."""
+    from .parameter_notation import preserved_fields
+    pending = output.get('review_items', [])
+    if not pending:
+        return set()
+    locations = preserved_fields(pending, segments)
+    if not locations:
+        return set()
+    remaining = [item for item in pending if item.get('locator') not in locations]
+    output['review_items'] = remaining
+    output['untranslated'] = sum(not item.get('image') for item in remaining)
+    if 'total' in output:
+        output['total'] = max(output.get('translated', 0), output['total']-len(locations))
+    audit = output.get('output_audit') or {}
+    issues = [item for item in audit.get('issues', [])
+              if item.get('kind') != 'untranslated' or item.get('locator') not in locations]
+    if audit:
+        audit.update(issues=issues, status='partial' if issues else 'complete')
+    output['translation_complete'] = not remaining and not issues
+    output['needs_review'] = max(len(remaining), output.get('needs_review', 0)-len(locations))
+    if output['translation_complete'] and not output['needs_review']:
+        output['status'] = 'complete'
+    return locations
 
 
 def ensure_coverage(expected,completed,pending,paragraphs):
@@ -193,11 +268,11 @@ def salvage_untranslated_clauses(pending, paragraphs, src, dst, client, cancel, 
     return saved
 
 
-def repaired_pages(items,compute,workers,cancel,page_key,on_retry=None,client=None):
+def repaired_pages(items,compute,workers,cancel,page_key,on_retry=None,client=None,*,page_worker=None):
     """Repair content once; exhausted transport only after proven recovery."""
     from .translation import check_cancel
     failed=[]
-    for result in ordered_pages(items,compute,workers,cancel,page_key):
+    for result in ordered_pages(items,compute,workers,cancel,page_key,page_worker=page_worker):
         item,_,_,error=result
         if (isinstance(error,ValueError) and not getattr(error,'retry_exhausted',False)
                 or transport_epoch(error) is not None):failed.append((item,error,result))

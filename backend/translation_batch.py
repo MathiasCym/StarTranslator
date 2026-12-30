@@ -55,10 +55,14 @@ def translate_batch(client, entries, glossary, references, segments, page_contex
         return {}  # Regenerate separately; partial batch JSON is never accepted.
     except LLMUnavailable as error:
         return {index: error for index, _, _ in entries}
+    return indexed_rows(result, [index for index, _, _ in entries])
+
+
+def indexed_rows(result, indices):
     rows = result.get('items') if isinstance(result, dict) else None
     if not isinstance(rows, list):
         return {}
-    expected = {str(index): index for index, _, _ in entries}
+    expected = {str(index): index for index in indices}
     found, duplicates = {}, set()
     for row in rows:
         if not isinstance(row, dict): continue
@@ -69,3 +73,77 @@ def translate_batch(client, entries, glossary, references, segments, page_contex
     # Missing/duplicate IDs fall back only at those paragraphs. Every accepted
     # item still passes residual/numeric/style checks in mapped_translation.
     return {expected[key]: row for key, row in found.items() if key not in duplicates}
+
+
+def translate_chinese_page(page, compute, client, cancel, src, dst, mode, context, checkpoint, tracker):
+    """Group complete paragraphs, retaining each paragraph's original prompt and validation."""
+    from . import text_languages as text
+    from .checkpoints import translation_key
+    from .multilingual_quality import script_positions
+    from .replacer.styled_text import slice_groups
+    from .text_integrity import command_literal
+    from .translation import check_cancel
+    from .translation_activity import RequestActivity
+
+    results = []
+    pending = []
+    size = 0
+
+    def flush():
+        nonlocal size
+        if len(pending) == 1:
+            results.append(compute(pending[0][0]))
+        elif pending:
+            systems = list(dict.fromkeys(system for _, _, system in pending))
+            contexts = list(dict.fromkeys(payload['相邻原文（仅供理解）'] for _, payload, _ in pending))
+            items = []
+            for i, (_, payload, system) in enumerate(pending):
+                row = dict(payload, id=str(i), 规则编号=systems.index(system))
+                row['语境编号'] = contexts.index(row.pop('相邻原文（仅供理解）'))
+                items.append(row)
+            prompt = json.dumps({'规则': systems, '语境': contexts, '待译段落': items}, ensure_ascii=False)
+            rows = {}
+            if len(prompt) <= 36000:
+                check_cancel(cancel)
+                request = RequestActivity(client, lambda msg: tracker.update(pending[0][0][0].id, msg))
+                try:
+                    answer = request.chat_json(prompt, system='每个段落独立翻译，规则编号和语境编号均从0开始。'
+                        '结合各自上下文选词，保留每段边界，严禁合并或交换。只返回 '
+                        '{"items":[{"id":"原编号","translation":"该段完整译文"}]}。每个编号只出现一次。',
+                        max_tokens=8000)
+                    rows = indexed_rows(answer, range(len(items)))
+                except (LLMResponseInvalid, LLMTruncated, ValueError):
+                    pass
+                except LLMUnavailable as error:
+                    results.extend((item, None, [], error) for item, _, _ in pending)
+                    pending.clear()
+                    size = 0
+                    return
+            for i, (item, _, _) in enumerate(pending):
+                results.append(compute(item, batch_target=rows.get(i, {}).get('translation')))
+        pending.clear()
+        size = 0
+
+    for item in page:
+        check_cancel(cancel)
+        segment, members, groups = item
+        source = segment.text
+        if (len(members) != 1 or not groups or len(source) > 600 or
+                any(c in source for c in '\r\n\v') or command_literal(source) or
+                not text.CHINESE.search(text.prose(source))):
+            flush()
+            results.append(compute(item))
+            continue
+        sliced = slice_groups(groups, 0, len(source), visual_keys=True)
+        if checkpoint and checkpoint.get(translation_key(segment, source, sliced)) is not None:
+            flush()
+            results.append(compute(item))
+            continue
+        if len(pending) == MAX_ITEMS or size + len(source) > MAX_CHARACTERS:
+            flush()
+        payload, system, _, _ = text.translation_request(source, {}, src, dst, context=context(segment, members),
+            mode=mode, humanize=text.natural_expression(source), source_scripts=script_positions(sliced), terminology=False)
+        pending.append((item, payload, system))
+        size += len(source)
+    flush()
+    return results

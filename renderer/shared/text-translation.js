@@ -1,15 +1,34 @@
 /* The same plain-text editor is used by desktop and the owned LAN session. */
 ;(() => {
-  window.StarTextTranslation = { mount({ button, request, prefix, host, languagesPath, openLanguagePacks, onOpen = () => true, onClose = () => {}, ready = async () => {} }) {
+  window.StarTextTranslation = { mount({ button, request, prefix, host, languagesPath, openLanguagePacks, readImage, onOpen = () => true, onClose = () => {}, ready = async () => {} }) {
     const dialog = host || document.createElement('section')
+    const icon = path => `<svg class="text-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`
     dialog.className = 'text-translator text-inline'
     dialog.hidden = true
     dialog.setAttribute('aria-labelledby', 'textTranslationTitle')
     dialog.innerHTML = `<h2 id="textTranslationTitle" class="sr-only">文本翻译</h2>
-      <div class="text-toolbar"><label>源语言 <select data-source-language aria-label="文本源语言"></select></label><button type="button" data-swap aria-label="交换语言，已有完整译文时同时交换文本" title="交换语言">⇄</button><label>目标语言 <select data-target-language aria-label="文本目标语言"></select></label><button type="button" data-clear>清空</button></div>
-      <div class="text-editors"><label><span class="text-editor-heading">原文 <span data-count>0 / 20,000 字符</span></span><textarea data-source maxlength="20000" placeholder="粘贴或输入需要翻译的文本…" spellcheck="false"></textarea></label><label><span class="text-editor-heading">译文</span><textarea data-target readonly placeholder="译文将在这里显示…" spellcheck="false"></textarea></label></div>
+      <div class="text-toolbar">
+        <label>源语言 <select data-source-language aria-label="文本源语言"></select></label>
+        <button type="button" data-swap aria-label="交换语言，已有完整译文时同时交换文本" title="交换语言">${icon('M3 7h18l-4-4m4 14H3l4 4')}</button>
+        <label>目标语言 <select data-target-language aria-label="文本目标语言"></select></label>
+      </div>
+      <div class="text-editors">
+        <section class="text-pane">
+          <div class="text-editor-heading"><label for="textSource">原文</label><span data-count>0 / 20,000 字符</span>
+            ${readImage ? `<button type="button" data-image title="提取图片中的文字，追加到原文框">${icon('M3 4h18v16H3zM3 16l6-6 5 5 3-3 4 4M15 8h1')}图片转文字</button>` : ''}
+            <button type="button" data-clear>${icon('M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7')}清空</button>
+          </div>
+          <textarea id="textSource" data-source maxlength="20000" placeholder="粘贴或输入需要翻译的文本…" spellcheck="false"></textarea>
+        </section>
+        <section class="text-pane">
+          <div class="text-editor-heading"><label for="textTarget">译文</label>
+            <button type="button" data-copy disabled>${icon('M8 8h12v13H8zM16 8V3H3v13h5')}复制译文</button>
+          </div>
+          <textarea id="textTarget" data-target readonly placeholder="译文将在这里显示…" spellcheck="false"></textarea>
+        </section>
+      </div>
       <div class="text-feedback"><p id="textOfflineNotice" class="offline-translation-notice" hidden>离线翻译可能出现漏译或误译，请核对关键内容。</p><progress max="100" hidden aria-label="文本翻译进度"></progress><p data-status role="status" aria-live="polite"></p><p data-error role="alert" hidden></p></div>
-      <footer class="text-actions"><button type="button" data-copy disabled>复制译文</button>
+      <footer class="text-actions">
         <div class="translation-engine-actions">
           <fieldset class="translation-engine-choice" data-engine>
             <legend class="sr-only">文本翻译引擎</legend>
@@ -18,7 +37,7 @@
           </fieldset>
           ${openLanguagePacks ? '<button class="engine-packs" type="button" data-language-packs aria-label="管理离线语言包" aria-haspopup="dialog" aria-controls="offlineLanguagePacks" hidden>语言包</button>' : ''}
         </div>
-        <button type="button" data-retry hidden>重试未完成段落</button><button type="button" data-cancel hidden>取消翻译</button><button type="button" data-start class="primary">开始翻译</button></footer>`
+        <button type="button" data-retry hidden>${icon('M4 11a8 8 0 1 1 2 7M4 4v7h7')}重试未完成段落</button><button type="button" data-cancel hidden>${icon('M6 6h12v12H6z')}取消翻译</button><button type="button" data-start class="primary">${icon('M3 12h18m-7-7 7 7-7 7')}开始翻译</button></footer>`
     if (!host) document.querySelector('main').append(dialog)
     const find = selector => dialog.querySelector(selector)
     const source = find('[data-source]'), target = find('[data-target]'), sourceLanguage = find('[data-source-language]'), targetLanguage = find('[data-target-language]')
@@ -40,6 +59,7 @@
       find('[data-start]').disabled = locked || !languagesReady || sourceLanguage.value === targetLanguage.value || !source.value.trim()
       find('[data-swap]').disabled = locked || !languagesReady
       find('[data-clear]').disabled = locked
+      if (readImage) find('[data-image]').disabled = locked || !languagesReady || !window.StarDocumentLanguages.names[sourceLanguage.value]
       find('[data-cancel]').hidden = !busy
       find('[data-copy]').disabled = !target.value || locked
       find('[data-retry]').hidden = locked || !active || complete || !matches()
@@ -137,6 +157,24 @@
     }
     source.addEventListener('input', () => { find('[data-count]').textContent = `${source.value.length.toLocaleString()} / 20,000 字符`; controls() })
     for (const select of [sourceLanguage,targetLanguage]) select.onchange = languageControls
+    if (readImage) find('[data-image]').onclick = async () => {
+      submitting = true
+      controls()
+      try {
+        const text = await readImage(sourceLanguage.value)
+        if (text) {
+          const next = [source.value, text].filter(Boolean).join('\n')
+          if (next.length > source.maxLength) throw Error('加入图片文字后超出文本长度上限。')
+          source.value = next
+          target.value = ''
+          complete = false
+          active = null
+          source.dispatchEvent(new Event('input'))
+          message('')
+        }
+      } catch (error) { message(error.message, true) }
+      finally { submitting = false; controls() }
+    }
     find('[data-clear]').onclick = () => {
       source.value = target.value = ''; complete = false; active = null; source.dispatchEvent(new Event('input'))
       message(''); source.focus()

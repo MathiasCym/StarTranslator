@@ -4,6 +4,21 @@ const esc = x => String(x ?? '').replace(/[&<>"']/g,c => ({'&':'&amp;','<':'&lt;
 let csrf = '', jobs = [], selected = '', comparison = null, lastDetail = '', polling = false, comparisonBase = '', uploading = false
 const labels = {translate:'翻译',check:'校对',translate_review:'翻译并校对',queued:'排队中',running:'处理中',complete:'已完成',failed:'未完成',cancelled:'已取消',partial:'部分完成',interrupted:'已中断'}
 const textEditor = window.StarTextTranslation.mount({ button: $('openTextTranslation'), host:$('textWorkspace'), prefix: '/shared/text/jobs', languagesPath:'/shared/text/languages',
+  readImage: async language => {
+    const picker = document.createElement('input')
+    picker.type = 'file'
+    picker.accept = '.png,.jpg,.jpeg,.bmp,.webp'
+    const file = await new Promise(resolve => {
+      picker.onchange = () => resolve(picker.files[0])
+      picker.oncancel = () => resolve(null)
+      picker.click()
+    })
+    if (!file) return
+    const body = new FormData()
+    body.append('image',file)
+    body.append('language',language)
+    return (await api('/shared/text/image',{method:'POST',body})).text
+  },
   onOpen: () => { document.body.classList.add('shared-text-view'); $('sharedWork').removeAttribute('aria-current'); document.querySelector('.heading h1').textContent='文本工作台'; return true },
   onClose: () => { document.body.classList.remove('shared-text-view'); $('sharedWork').setAttribute('aria-current','page'); document.querySelector('.heading h1').textContent='共享工作台' },
   request: (method, path, body) => api(path, { method, ...(body ? { body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } } : {}) }),
@@ -57,43 +72,70 @@ $('documentSource').onchange=()=>{
 $('documentTarget').onchange=()=>selectDocumentPair($('documentSource').value,$('documentTarget').value)
 $('documentDirection').onchange=()=>{documentCheck=$('documentDirection').value;saveDocumentLanguages()}
 $('swapDocumentLanguages').onclick=()=>selectDocumentPair($('documentTarget').value,$('documentSource').value)
+const filePicker = $('files')
+const documentFormats = filePicker.accept
+const fileQueues = {image:[], documents:[]}
+let pictureMode = false
 function mode() {
   const kind=document.querySelector('[name=kind]:checked').value,hasPresentation=[...$('files').files].some(file=>/\.pptx$/i.test(file.name))
+  if (pictureMode !== (kind === 'image')) {
+    fileQueues[pictureMode ? 'image' : 'documents'] = [...filePicker.files]
+    pictureMode = kind === 'image'
+    const queue = new DataTransfer()
+    for (const file of fileQueues[pictureMode ? 'image' : 'documents']) queue.items.add(file)
+    filePicker.files = queue.files
+    filePicker.accept = pictureMode ? '.png,.jpg,.jpeg,.bmp,.webp' : documentFormats
+    filePicker.closest('label').querySelector('strong').textContent = pictureMode ? '添加图片' : '添加文档'
+    filePicker.closest('label').querySelector('span').textContent = pictureMode ? 'PNG · JPG · BMP · WebP' : 'Word · PPT · PDF · Excel · 文本等'
+    $('fileNames').textContent = [...filePicker.files].map(f=>f.name).join('、')
+    $('parallelWork').closest('label').hidden = pictureMode
+    $('references').closest('details').hidden = pictureMode
+  }
   renderDocumentLanguages()
+  $('sharedImages').hidden = pictureMode || kind === 'check'
   $('submit').textContent = kind === 'check' ? '开始校对' : kind === 'translate_review' ? '翻译并校对' : '开始翻译'
   $('submit').disabled = uploading || !$('files').files.length
   $('sharedLlmOption').hidden = kind !== 'check'
   $('speakerNotesOption').hidden=!hasPresentation
-  if(!hasPresentation)$('includePptNotes').checked=false
+  if(!hasPresentation && !pictureMode)$('includePptNotes').checked=false
   $('sharedEngineField').hidden=kind==='check'
   const showOfflineNotice=kind!=='check'&&$('sharedEngine').value==='offline'
   $('sharedOfflineNotice').hidden=!showOfflineNotice
   if(showOfflineNotice)$('sharedEngine').setAttribute('aria-describedby','sharedOfflineNotice')
   else $('sharedEngine').removeAttribute('aria-describedby')
   $('outputField').hidden=kind!=='translate_review'; $('translationOptions').hidden=kind==='check'||!hasPresentation||$('sharedEngine').value==='offline'
-  if(!hasPresentation){document.querySelector('[name=translationMode][value=faithful]').checked=true;$('translationOptions').querySelector('.translation-help-button').setAttribute('aria-expanded','false');$('translationOptions').querySelector('.translation-help').hidden=true}
+  if(!hasPresentation && !pictureMode){document.querySelector('[name=translationMode][value=faithful]').checked=true;$('translationOptions').querySelector('.translation-help-button').setAttribute('aria-expanded','false');$('translationOptions').querySelector('.translation-help').hidden=true}
 }
 document.querySelectorAll('[name=kind]').forEach(el => el.onchange = mode); $('sharedEngine').onchange=mode; mode()
 for (const [id,label] of [['files','fileNames'],['references','referenceNames']]) $(id).onchange = () => { $(label).textContent = [...$(id).files].map(f=>f.name).join('、'); mode() }
+function confirmLanguage(prompt) {
+  return window.confirm(StarDocumentLanguages.mismatchMessage(prompt) + '\n\n按原方向继续翻译吗？')
+}
 $('form').onsubmit = async event => {
   event.preventDefault(); if (uploading || !$('files').files.length) return
   $('error').hidden = true
   const form = new FormData(), kind = document.querySelector('[name=kind]:checked').value
   const offline = kind !== 'check' && $('sharedEngine').value === 'offline'
   for (const file of $('files').files) form.append('files',file)
-  for (const file of $('references').files) form.append('references',file)
-  form.append('options',JSON.stringify({kind,direction:kind==='check'?documentCheck:offline?documentOffline:documentTranslation,
+  if (!pictureMode) for (const file of $('references').files) form.append('references',file)
+  form.append('options',JSON.stringify({kind:pictureMode?'translate':kind,include_images:!pictureMode&&kind!=='check'&&$('includeImages').checked,direction:kind==='check'?documentCheck:offline?documentOffline:documentTranslation,
     ...(offline ? {translation_engine:'offline'} : {}),
     translation_mode:document.querySelector('[name=translationMode]:checked').value,combined_output:$('outputMode').value,use_llm:!offline&&$('useLlm').checked,include_ppt_notes:$('includePptNotes').checked,workers:$('parallelWork').checked?3:1}))
   uploading = true; $('submit').disabled = true; $('uploadProgress').hidden = false; setProgress($('uploadProgress'),0,true)
   try {
-    const job = await new Promise((resolve,reject) => {
+    const submit = () => new Promise((resolve,reject) => {
       const xhr = new XMLHttpRequest(); xhr.open('POST','/shared/jobs'); xhr.setRequestHeader('X-Star-CSRF',csrf)
       xhr.upload.onprogress = e => { if(e.lengthComputable) { setProgress($('uploadProgress'),100*e.loaded/e.total,true); $('uploadStatus').textContent = `正在上传 ${Math.round(100*e.loaded/e.total)}%` } }
       xhr.onerror = () => reject(Error('未能连接共享电脑，请检查局域网连接。'))
       xhr.onload = () => { try { const value=JSON.parse(xhr.responseText); if(xhr.status!==200) reject(Error(value.error)); else resolve(value) } catch(e) { reject(Error('上传未完成，请重试。')) } }
       xhr.send(form)
     })
+    let job = await submit()
+    if (job.language_prompt) {
+      if (!confirmLanguage(job.language_prompt)) { $('uploadStatus').textContent = ''; $('documentSource').focus(); return }
+      form.set('options', JSON.stringify({...JSON.parse(form.get('options')), confirm_source_language:true}))
+      job = await submit()
+    }
     selected = job.id; lastDetail = ''; $('files').value = ''; $('references').value = ''; $('fileNames').textContent = ''; $('referenceNames').textContent = ''; $('uploadStatus').textContent = '上传完成，已加入任务队列。'; await refresh()
   } catch(e) { showError(e) } finally { uploading = false; $('uploadProgress').hidden = true; mode() }
 }
@@ -109,7 +151,18 @@ async function refresh() {
       const row=$('jobs').querySelector(`[data-show="${job.id}"]`)?.parentElement
       if(!row)continue
       const button=document.createElement('button');button.textContent=job.can_resume?'继续未完成任务':'恢复校对报告';button.className='primary'
-      button.onclick=async()=>{button.disabled=true;try{const restored=await api(`/shared/jobs/${job.id}/resume`,{method:'POST'});selected=restored.id;lastDetail='';await refresh()}catch(error){showError(error)}finally{button.disabled=false}}
+      button.onclick=async()=>{
+        button.disabled=true
+        try {
+          const path = `/shared/jobs/${job.id}/resume`
+          let restored=await api(path,{method:'POST'})
+          if (restored.language_prompt) {
+            if (!confirmLanguage(restored.language_prompt)) return
+            restored=await api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm_source_language:true})})
+          }
+          selected=restored.id;lastDetail='';await refresh()
+        }catch(error){showError(error)}finally{button.disabled=false}
+      }
       row.append(button)
     }
     $('jobs').querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{try {await api(`/shared/jobs/${b.dataset.cancel}/cancel`,{method:'POST'});await refresh()}catch(e){showError(e)}})
@@ -148,6 +201,7 @@ function renderDetail() {
   const noSuggestions=report&&!report.findings?.length
   const outputs=(result.outputs||[]).map((o,i)=>{
     const warnings=[...new Set([...(o.review_items||[]),...(o.layout_warnings||[]),...(result.automatic_combined?o.warnings||[]:[])].map(w=>w.reason).filter(Boolean))]
+    for (const item of o.terminology_pending||[]) warnings.push(`${item.slide?'第 '+item.slide+' 页':item.locator} · ${item.source} → ${item.standard}`)
     const label=o.draft_pending?'待补译稿':o.draft?'初稿':o.auto_exported?'最终文件':'当前文件'
     return `<div class="row-actions"><span>${esc(o.path)}${o.staged?' · 等待确认后保存':''}</span>${o.comparison_id?`<button class="comparison-button" data-compare="${i}" title="对照原稿与${label}">${PageComparison.buttonContent}<span>· ${label}</span></button>`:''}</div>${o.consistency_hits&&!report?`<p class="hint">发现 ${o.consistency_hits} 项全文用语统一建议，可在校对报告中确认。</p>`:''}${warnings.length?`<details><summary>查看需检查的位置</summary>${warnings.map(w=>`<p class="hint">${esc(w)}</p>`).join('')}</details>`:''}`
   }).join('')

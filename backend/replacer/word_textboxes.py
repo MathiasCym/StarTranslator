@@ -25,9 +25,10 @@ def _on(sources, tag):
     return False
 
 
-def _properties(document, paragraph, run=None):
+def _properties(document, paragraph, run=None, by_id=None):
     styles = document.styles.element
-    by_id = {s.get(qn('w:styleId')):s for s in styles.findall(qn('w:style'))}
+    if by_id is None:
+        by_id = {s.get(qn('w:styleId')):s for s in styles.findall(qn('w:style'))}
     direct = paragraph.find(qn('w:pPr'))
     chain, seen = [], set()
     key = _value([direct], 'pStyle')

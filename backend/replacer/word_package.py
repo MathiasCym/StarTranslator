@@ -39,6 +39,9 @@ def save_word(source, document, destination):
             data=generated.read(info.filename) if info.filename in allowed and info.filename in names else original
             if data!=original and signature(data)!=signature(original):
                 raise ValueError('Word 链接、域控件或嵌入对象发生变化，已阻止覆盖原有信息。')
+            if info.filename=='word/document.xml' and getattr(document,'_star_toc_targets',None):
+                from ..word_references import restore_toc_targets
+                data=restore_toc_targets(data,document._star_toc_targets)
             parts[info.filename]=data
         # Validate immutable structures first. Only then contain broken input
         # references; valid fields, instructions, links and bookmarks stay intact.

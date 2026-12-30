@@ -6,11 +6,10 @@ dialog.shared-dialog, dialog#comparison, dialog#contactDialog {
 }
 dialog#lanDialog { width: min(680px, calc(100vw - 40px)); max-height: calc(100dvh - 48px); overflow: hidden; }
 dialog#lanDialog[open] { display: flex; flex-direction: column; }
-dialog#lanDialog .panel-head { flex-shrink: 0; padding: 8px 0; background: transparent; }
 dialog#lanDialog .lan-dialog-body {
   min-height: 0; overflow: auto;
   /* The scrollport includes the outer focus ring and the buttons' soft glow. */
-  margin-inline: -16px; padding: 8px 16px 24px; scroll-padding: 12px;
+  margin-inline: calc(-1 * var(--window-inset)); padding: 8px var(--window-inset) 24px; scroll-padding: 12px;
 }
 dialog#lanDialog .lan-dialog-body > .hint { margin:8px 0 12px; }
 dialog#lanDialog label { margin:12px 0; }
@@ -31,7 +30,7 @@ dialog#comparison[open] { display: flex; flex-direction: column; gap: 8px; }
 .pc-surface { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; }
 .pc-surface:fullscreen { box-sizing: border-box; width: 100%; height: 100%; padding: 18px; overflow: hidden; background: #0d2539; color: #e7f2ff; }
 .pc-surface::backdrop { background: #081524; }
-.pc-surface > .panel-head, .pc-surface > .section-head, .pc-surface > #comparisonNote,
+.pc-surface > #comparisonNote,
 .pc-surface > .comparison-filters, .pc-surface > .filters { flex-shrink: 0; }
 .pc-surface > .comparison-scroll { flex: 1; min-height: 0; height: auto; }
 .pc-toolbar { display: flex; flex-shrink: 0; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -45,7 +44,6 @@ dialog#comparison[open] { display: flex; flex-direction: column; gap: 8px; }
 .comparison-button:disabled { opacity: .5; cursor: default; }
 .comparison-button[hidden] { display: none!important; }
 .pc-fullscreen-status { margin: 0; color: #ffbf89; font-size: 14px; }
-dialog#comparisonDialog > .panel-head, dialog#comparison > .section-head,
 dialog#comparisonDialog > #comparisonNote, dialog#comparison > #comparisonNote,
 dialog#comparisonDialog > .comparison-filters, dialog#comparison > .filters { flex-shrink: 0; }
 dialog#comparison > .comparison-scroll { flex: 1; min-height: 0; height: auto; }
@@ -72,7 +70,7 @@ dialog#contactDialog { width: min(550px,94vw); height: auto; max-height: 90dvh; 
 .contact-email input { font-size: 18px; }
 @media(max-width:700px) {
   .pc-surface:fullscreen { padding: 10px; }
-  dialog#comparisonDialog,dialog#comparison { width: calc(100vw - 16px); padding: 10px!important; }
+  dialog#comparisonDialog,dialog#comparison { width: calc(100vw - 16px); }
   .pc-panes { gap: 6px; }
   .pc-pane-head { padding: 6px; flex-direction: column; gap: 0; align-items: start; }
   .pc-pane-head small { max-width: 100%; font-size: 12px; }

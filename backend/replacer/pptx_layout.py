@@ -156,6 +156,7 @@ def _paragraph_data(frame, shape, slide, document):
     font_scale = float(norm.get('fontScale','100000')) / 100000 if norm is not None else 1
     result = []
     class BlankRun:
+        is_spacer = True
         def __init__(self,paragraph): self._r,self.paragraph=paragraph._p,paragraph
         text=' '
         @property
@@ -338,11 +339,23 @@ def capture_layout(document, locators):
     return snapshots
 
 
-def _variant(data, compact=False, font=None):
+def unchanged_paragraphs(data, source_data):
+    """Keep existing text at its own size when another paragraph is translated."""
+    if len(data) != len(source_data):
+        return set()
+    unchanged = set()
+    for (paragraph, pieces, *_), (_, original, *_) in zip(data, source_data):
+        visible = ''.join(run.text for run, _ in pieces)
+        if visible.strip() and visible == ''.join(run.text for run, _ in original):
+            unchanged.add(paragraph._p)
+    return unchanged if len(unchanged) < len(data) else set()
+
+
+def _variant(data, compact=False, font=None, protected=()):
     result=[]
     for paragraph,pieces,left,right,indent,spacing,bullet in data:
         spacing=dict(spacing)
-        if compact and adjustable_paragraph(pieces):
+        if compact and paragraph._p not in protected and adjustable_paragraph(pieces):
             kind,value=spacing.get('lnSpc',('spcPct',100000))
             # Keep a full glyph-height baseline; remove excess leading only.
             spacing['lnSpc']=('spcPct',100000) if kind=='spcPts' else ('spcPct',min(value,100000))
@@ -358,7 +371,9 @@ def _variant(data, compact=False, font=None):
 def adjustable_paragraph(pieces):
     from ..parameter_notation import is_pptx_field
     text=''.join(run.text for run,_ in pieces).strip()
-    return bool(text) and not is_pptx_field(text)
+    # A native blank paragraph takes up a full line. Fit its end marker
+    # alongside the visible runs, without deleting the spacer itself.
+    return any(getattr(run,'is_spacer',False) for run,_ in pieces) or bool(text) and not is_pptx_field(text)
 
 
 def through_last_text(data):
@@ -435,18 +450,18 @@ def _step(size,original,visual=False):
     return next((v for v in reversed(FONT_STEPS) if floor<=v<size-.005),size)
 
 
-def _sized(data,page,targets):
+def _sized(data,page,targets,protected=()):
     return [(p,[(r,(st[0],targets[_cohort(page,st)],*st[2:])) for r,st in pieces]
-               if adjustable_paragraph(pieces) else pieces,l,rr,i,sp,b)
+               if p._p not in protected and adjustable_paragraph(pieces) else pieces,l,rr,i,sp,b)
             for p,pieces,l,rr,i,sp,b in data]
 
 
-def _reconcile_sizes(plans,targets):
+def _reconcile_sizes(plans,targets,protected=()):
     """Unify close fits, without a cramped label shrinking the entire page."""
     groups={}
     for _,_,_,data,scope,*_ in plans:
-        for _,pieces,*_ in data:
-            if not adjustable_paragraph(pieces):continue
+        for paragraph,pieces,*_ in data:
+            if paragraph._p in protected or not adjustable_paragraph(pieces):continue
             for run,style in pieces:
                 if not run.text.strip():continue
                 key=_cohort(scope,style)
@@ -461,12 +476,12 @@ def _reconcile_sizes(plans,targets):
             remaining=[k for k in remaining if k not in cluster]
 
 
-def _preserve_emphasis(plans,targets):
+def _preserve_emphasis(plans,targets,protected=()):
     """Keep source size contrast within mixed-size paragraphs, across page peers."""
     pairs=set()
     for _,_,_,data,page,*_ in plans:
-        for _,pieces,*_ in data:
-            if not adjustable_paragraph(pieces):continue
+        for paragraph,pieces,*_ in data:
+            if paragraph._p in protected or not adjustable_paragraph(pieces):continue
             styles={_cohort(page,st) for r,st in pieces if r.text.strip()}
             pairs.update((big,small) for big in styles for small in styles if big[2]>small[2]+.5)
     for _ in range(20):
@@ -497,6 +512,7 @@ def fit_document(document, changed, snapshots=None, constraints=None):
     peers=[k+('0' if k.endswith('/') else '/p0') for k,v in snapshots.items() if v['page'] in active_pages]
     targets={}
     plans=[]
+    protected=set()
     origins=getattr(document,'_star_cohort_origins',{})
     document._star_cohort_origins=origins
     from .pptx_style_manifest import run_key
@@ -510,6 +526,8 @@ def fit_document(document, changed, snapshots=None, constraints=None):
                 page=original['page'] if original else document.slides.index(slide)+1 if slide is not None else key.split('/body')[0]
                 scope=(page,key)
                 data=_paragraph_data(frame,shape,slide,document)
+                if original:
+                    protected.update(unchanged_paragraphs(data, original['data']))
                 touched=any(c.startswith(key.rstrip('/')+'/') for c in requested) and (not constraints or key in constraints)
                 if not any(adjustable_paragraph(pieces) for _,pieces,*_ in data):continue
                 restored=[]
@@ -582,8 +600,9 @@ def fit_document(document, changed, snapshots=None, constraints=None):
                     chosen=unit; compact=False
                     if touched:
                         if estimate(through_last_text(chosen) if top_anchor else chosen,width,metrics,wrap=wrap)[0]>budget:
-                            chosen=_variant(unit,compact=True);compact=True
-                        cohorts={_cohort(scope,st) for _,pieces,*_ in chosen if adjustable_paragraph(pieces) for _,st in pieces}
+                            chosen=_variant(unit,compact=True,protected=protected);compact=True
+                        cohorts={_cohort(scope,st) for p,pieces,*_ in chosen
+                                 if p._p not in protected and adjustable_paragraph(pieces) for _,st in pieces}
                         local={c:targets[c] for c in cohorts}
                         if constraints and key in constraints:
                             for c in cohorts: local[c]=min(local[c],_step(rendered_sizes.get(c,local[c]),c[2],visual=True))
@@ -592,7 +611,7 @@ def fit_document(document, changed, snapshots=None, constraints=None):
                                 height_data=through_last_text(chosen)
                             else:
                                 height_data=chosen
-                            measured=_sized(height_data,scope,local)
+                            measured=_sized(height_data,scope,local,protected)
                             mh,_,clip=estimate(measured,width,metrics,wrap=wrap)
                             return mh<=budget and not clip
                         while not fits():
@@ -611,19 +630,20 @@ def fit_document(document, changed, snapshots=None, constraints=None):
                     unit_plans.append((chosen,budget,compact))
                 plans.append((key,frame,location,data,scope,width,height,wrap,natural,budgets,unit_plans,touched))
             # Close peers share a clean size; unrelated crowded frames remain local.
-            _reconcile_sizes(plans,targets)
-            _preserve_emphasis(plans,targets)
+            _reconcile_sizes(plans,targets,protected)
+            _preserve_emphasis(plans,targets,protected)
             for key,frame,location,data,page,width,height,wrap,natural,budgets,units,touched in plans:
                 any_change=False
                 for index,(unit,budget,compact) in enumerate(units):
-                    chosen=_sized(unit,page,targets)
+                    chosen=_sized(unit,page,targets,protected)
                     measured,_,clip=estimate(through_last_text(chosen) if frame._txBody.bodyPr.get('anchor','t')=='t' else chosen,
                                             width,metrics,wrap=wrap)
-                    reduced=any(targets[_cohort(page,st)]<st[1]-.005 for _,pieces,*_ in unit if adjustable_paragraph(pieces) for _,st in pieces)
+                    reduced=any(targets[_cohort(page,st)]<st[1]-.005 for p,pieces,*_ in unit
+                                if p._p not in protected and adjustable_paragraph(pieces) for _,st in pieces)
                     ok=measured<=budget+.2 and not clip
                     padding=max(0,budget-measured-.1) if touched and budgets and index<len(units)-1 and ok else 0
                     if touched or reduced:
-                        _write_typography(chosen,1,False,compact,padding,True)
+                        _write_typography([row for row in chosen if row[0]._p not in protected],1,False,compact,padding,True)
                         any_change=True
                     if touched and not ok:
                         warnings.append({**location,'reason':f'第 {index+1} 段空间不足，已保留完整文字，请确认该处排版。'})

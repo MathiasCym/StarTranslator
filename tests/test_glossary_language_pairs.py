@@ -32,6 +32,54 @@ class LanguagePairsTests(unittest.TestCase):
         self.assertEqual({r['en'] for r in rows if r['zh']=='刷新率'},{'リフレッシュレート','別の意味'})
         self.assertFalse(pairs.path().exists());self.assertEqual(Path(self.english['path']).read_bytes(),self.before)
 
+    def test_candidate_suggestions_use_the_selected_language_and_never_confirm_terms(self):
+        client = app.test_client()
+        cases = [
+            ('en-US','英语','refresh rate','refresh frequency'),
+            ('zh-Hant-TW','繁体中文','刷新率','螢幕更新頻率'),
+            ('ja-JP','日语','リフレッシュレート','画面更新率'),
+            ('ko','韩语','재생률','화면 갱신 속도'),
+        ]
+        with patch('backend.features_api.LLMClient') as model:
+            for language, name, standard, candidate in cases:
+                with self.subTest(language=language):
+                    model.return_value.chat_json.return_value = [standard, 'old alias', 'old candidate',
+                        'old wrong', ' '+candidate+' ', candidate, '']
+                    entry = {'zh':'刷新率','en':standard,'variants':['old alias'],
+                        'machine_variants':['old candidate'],'wrong_variants':['old wrong'],'priority':1}
+                    response = client.post('/api/lexicon/suggest',json={
+                        'entry':entry,'language':language,'english_reference':'refresh rate'})
+                    self.assertEqual(response.status_code,200,response.json)
+                    self.assertEqual(response.json['variants'],[candidate])
+                    prompt = model.return_value.chat_json.call_args.args[0]
+                    self.assertIn(name+'机翻候选写法',prompt)
+                    payload = json.loads(prompt.split('\n')[-1])
+                    self.assertEqual(payload['translation'],standard)
+                    if language != 'en-US':
+                        self.assertEqual(payload['english_reference'],'refresh rate')
+            # An existing multilingual entry with no official translation may
+            # record a candidate, without inventing a confirmed translation.
+            model.return_value.chat_json.return_value = ['未登録用語']
+            response = client.post('/api/lexicon/suggest',json={
+                'entry':{'zh':'缺项','en':'','priority':2},
+                'language':'ja-JP','english_reference':'missing'})
+            self.assertEqual(response.status_code,200,response.json)
+            table = pairs.table('ja-JP')
+            row = next(row for row in table['rows'] if row[pairs.FIELDS.index('_english')]=='missing')
+            row[pairs.FIELDS.index('machine_variants')] = '\n'.join(response.json['variants'])
+            pairs.save('ja-JP',table['rows'],table['columns'],table['fingerprint'])
+            saved = next(dict(zip(pairs.FIELDS,row)) for row in pairs.table('ja-JP')['rows']
+                         if row[pairs.FIELDS.index('_english')]=='missing')
+            self.assertEqual((saved['en'],saved['priority'],saved['machine_variants']),('','2','未登録用語'))
+            korean = next(dict(zip(pairs.FIELDS,row)) for row in pairs.table('ko')['rows']
+                          if row[pairs.FIELDS.index('_english')]=='missing')
+            self.assertEqual(korean['machine_variants'],'')
+            previous_calls = model.return_value.chat_json.call_count
+            unsupported = client.post('/api/lexicon/suggest',json={'entry':{'zh':'词','en':'mot'},'language':'fr-FR'})
+            self.assertEqual(unsupported.status_code,400)
+            self.assertEqual(model.return_value.chat_json.call_count,previous_calls)
+        self.assertEqual(Path(self.english['path']).read_bytes(),self.before)
+
     def test_unsaved_language_edits_export_and_merge_without_writing_other_languages(self):
         client=app.test_client()
         baseline=pairs.table('ja-JP')

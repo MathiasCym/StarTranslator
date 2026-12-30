@@ -46,7 +46,7 @@ function installLexicon({ $, action, callApi, esc, basename, documentBusy, toast
     const latestQueued = pendingSave?.revision === editRevision
     $('saveLexicon').disabled = !loaded || !state.dirty || state.busy || latestQueued
     $('termForm').querySelectorAll('textarea,button,select').forEach(element => { element.disabled = !selected || state.busy })
-    $('suggestVariants').disabled = specialized() || !selected || state.busy || suggesting
+    $('suggestVariants').disabled = !selected || state.busy || suggesting
     $('termZh').readOnly = specialized() && !!cell(selectedRow(),'_id')
     $('tableBody').querySelectorAll('textarea,select,button').forEach(element => { element.disabled = state.busy })
     $('lexiconColumnOptions').querySelectorAll('input').forEach(element => { element.disabled = state.busy })
@@ -400,13 +400,19 @@ function installLexicon({ $, action, callApi, esc, basename, documentBusy, toast
   action('suggestVariants', async () => {
     const row = selectedRow()
     if (!row || state.busy || suggesting) return
+    const language = state.language
     const entry = Object.fromEntries(Object.values(fields).map(key => [key, listFields.includes(key) ? lines(cell(row, key)) : cell(row, key)]))
     entry.priority = Number(cell(row, 'priority')) || 2; entry.source = cell(row, 'source')
     suggesting = true; availability(); status('正在补充候选写法…')
     try {
-      const result = await callApi('POST', '/api/lexicon/suggest', { entry })
-      if (!state.rows.includes(row)) return
-      changeCell(row, 'machine_variants', [...new Set([...lines(cell(row, 'machine_variants')), ...result.variants])].join('\n'))
+      const result = await callApi('POST', '/api/lexicon/suggest', { entry, language, english_reference: cell(row, '_english') })
+      if (state.language !== language || !state.rows.includes(row) || cell(row, 'zh') !== entry.zh || cell(row, 'en') !== entry.en) return
+      const previous = lines(cell(row, 'machine_variants'))
+      const excluded = new Set([cell(row, 'en'), ...previous, ...lines(cell(row, 'variants')), ...lines(cell(row, 'wrong_variants'))]
+        .map(value => value.trim().toLowerCase()))
+      const added = result.variants.filter(value => !excluded.has(value.toLowerCase())).slice(0, Math.max(0, 100 - previous.length))
+      if (!added.length) { status('没有新增候选写法。'); return }
+      changeCell(row, 'machine_variants', [...previous, ...added].join('\n'))
       if (selectedRow() === row) { $('termMachine').value = cell(row, 'machine_variants'); resizeCell($('termMachine')) }
       status('候选已补充，请检查后保存。')
     } catch (error) { status(error.message, true); throw error }

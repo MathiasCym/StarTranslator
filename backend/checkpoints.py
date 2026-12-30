@@ -151,6 +151,47 @@ PREVIEW_BEFORE_BOUNDARY_REPAIR = {
 }
 
 
+# The preview before transport interruption handling changed. Translation and
+# review prompts are identical, so explicit resumes can reuse matching rows.
+PREVIEW_BEFORE_TRANSPORT_STOP = {
+    'terminology-review': 'e26fe88a0a59eddb46ac1aa9344f36799f04648a420890211e6491409bd4e940',
+    'translation': 'f93db206287c07965722802cfaa0db0c0018c55386db5ceb6256baf025e55819',
+    'translation-zh': 'cb7e24733c53b7e7d909df1e96f389dbedea2f723d3dd024da60a8c56be3ebeb',
+    'translation-multi': 'adf70d588d88074a0d7339cd2e3efd4d7a8c197fc537531188a4521b7ee1722d',
+    'review': '606b1c01680f9c9e4ef5727ac294b80a8125a9260626b92827aff0f7ebcd139f',
+    'review-zh': '0dbbd8034f0d8340c7090e61776eef02acfa4b53e4c7b854ac0479c864128278',
+    'review-multi': 'cfb3a3452e78a56eb7bb0fa195be2deb70726fcddd5ae41c81489a24e6f74121',
+    'document-progress': '8fed4455fa468f1e35e26013a2cfcfad7281a91f853923137e07e5af73ba5004',
+}
+
+
+# Direct PDF compression is opt-in. Existing faithful checkpoints still
+# match the original task, source, mode and model identity on explicit resume.
+PREVIEW_BEFORE_PDF_MODES = {
+    'translation': '72e08fc7c23344099a8a084d6a1b96ff1820dec479bc5c0978fa2f350da85eb1',
+    'translation-zh': '01c40ee329c1571767425a8d206e1f7694457e344afa1b2c79075151b6979e45',
+    'translation-multi': '051b9e19b0f5917a0b4c5bc77c3612b294668586435636c4018d72a823312907',
+    'review': 'b4c37ba219400b9d3a7d3472fb8765cbe91fe647f40fa1f8bcf9387685df2a27',
+    'review-zh': 'b3d48897ef32b6a29285f26c938b7c637f893ca64dbea63b77319d1aa1f8b1a6',
+    'review-multi': '769d7ded9ab7860ada37309799d35a9cd37ee296d987dce3208d07fb61eef188',
+    'document-progress': '694dabd74d59c95dc0407b28f646266d0a716ff5c3a6fcec1cb2d6cd9d5fd46d',
+    'terminology-review': '8f794fcdad27687c1f611ee766fd0140fa3a9200bb83b27125b062925001072f',
+}
+
+
+# Explicit resumes from the preview before PDF region fitting changed.
+PREVIEW_BEFORE_PDF_FITTING = {
+    'translation': '53444c846f01de8fe130fc48e37066c4900ff2bdb0a018db82cf929d97a3cfcc',
+    'translation-zh': '60afc934cc9e2d5f87c7d490371174206d31b698e08689d456ac6f04ee60b4a9',
+    'translation-multi': '329117747612b9185fbcd90a76f41ffa0437620d107e143eabb906724b3e06a1',
+    'review': 'b4c37ba219400b9d3a7d3472fb8765cbe91fe647f40fa1f8bcf9387685df2a27',
+    'review-zh': 'de38483043f8e87625b3d37188509941458ccb08be8da56c5118be3ad0ab2a1f',
+    'review-multi': 'c809921e4bd98f26cec80662b62f96903efba381be9fbe4de4236d8dc39a8412',
+    'document-progress': '1c3fc932cad149a9416795aac78ee9ff22117f45f0feb42e7424bc4047cb0ac1',
+    'terminology-review': 'eb20b09540b67e7daaf3fc066b711e6440df920dc235085fa8ba3e01921181a7',
+}
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
         separators=(',', ':')).encode('utf-8')).hexdigest()
@@ -173,7 +214,7 @@ def policy(stage):
     else:
         names += (['translation.py', 'translation_policy.py', 'translation_batch.py', 'translation_residual.py', 'replacer/styled_text.py', 'extract/office.py', 'replacer/pptx_package.py']
                   if stage == 'translation' else ['matcher/__init__.py', 'matcher/judge.py', 'matcher/batch.py'])
-    if stage=='translation-multi':names.append('japanese_style.py')
+    if stage=='translation-multi':names+=['japanese_style.py','translation_batch.py']
     # Checkout line endings must not change the meaning of a resumable policy.
     return digest([hashlib.sha256((Path(__file__).parent/name).read_bytes().replace(b'\r\n',b'\n')).hexdigest() for name in names])
 
@@ -209,14 +250,15 @@ class Checkpoint:
                     db.execute('INSERT OR REPLACE INTO checkpoint_scopes VALUES (?,?)',(self.scope,str(identity.get('source',''))))
                 rows = db.execute('SELECT item_key,value FROM checkpoints WHERE scope=? AND stage=?', (self.scope,stage)).fetchall()
                 if identity.get('task_session') is not None:
-                    for shipped in (SHIPPED_255, PREVIEW_BEFORE_SCOPED_REVIEW, SHIPPED_254, PREVIEW_BEFORE_BOUNDARY_REPAIR, PREVIEW_BEFORE_QUANTITY_REVIEW,
+                    for shipped in (PREVIEW_BEFORE_PDF_FITTING, PREVIEW_BEFORE_PDF_MODES, PREVIEW_BEFORE_TRANSPORT_STOP, SHIPPED_255, PREVIEW_BEFORE_SCOPED_REVIEW, SHIPPED_254, PREVIEW_BEFORE_BOUNDARY_REPAIR, PREVIEW_BEFORE_QUANTITY_REVIEW,
                                     SHIPPED_249, SHIPPED_248, SHIPPED_247, SHIPPED_246, SHIPPED_245, SHIPPED_244, SHIPPED_241):
                         if stage not in shipped:
                             continue
                         legacy_input=identity
                         if stage=='document-progress':
                             nested_policies=(('translation_policy','translation-multi'),
-                                             ('review_policy','review-multi'),('review_policy','review'))
+                                             ('translation_policy','translation-zh'),('translation_policy','translation'),
+                                             ('review_policy','review-multi'),('review_policy','review-zh'),('review_policy','review'))
                             legacy_input={**identity, **{key:shipped[name] for key,name in nested_policies
                                           if name in shipped and identity.get(key)==policy(name)}}
                         legacy=digest({'policy':shipped[stage],'input':legacy_input})

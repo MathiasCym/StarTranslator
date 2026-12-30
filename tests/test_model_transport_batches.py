@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -50,6 +50,9 @@ class BatchFixture:
         return {'translation': text}
 
     def chat_json(self, prompt, **kwargs):
+        from backend.replacer.word_layout import LAYOUT_REVIEW
+        if kwargs.get('system') == LAYOUT_REVIEW:
+            return {'items': []}
         self.calls += 1
         if self.delay: time.sleep(self.delay)
         if '【本批待译段落】\n' in prompt:
@@ -73,6 +76,58 @@ class BatchFixture:
 
 
 class TransportTests(unittest.TestCase):
+    def test_rate_limit_pauses_all_workers_and_retries_only_the_failed_review(self):
+        from concurrent.futures import ThreadPoolExecutor
+        client = LLMClient(provider='compatible', base_url='http://127.0.0.1:1/v1',
+                           model='fixture', api_key='', retries=2)
+        client._transport.cooldown = .01
+        calls = []
+        limited = threading.Event()
+        def send(request, **kwargs):
+            prompt = json.loads(request.data)['messages'][-1]['content']
+            calls.append((prompt, time.monotonic()))
+            if len(calls) == 1:
+                raise HTTPError('http://localhost', 429, 'Limited', {'Retry-After':'1'}, None)
+            return reply([])
+
+        def review(name):
+            return _judge_with_retry(Segment(name, 'test.docx', name, name), Glossary([]), client, '', [], None)
+
+        throttle = client._transport.throttle
+        def pause(*args):
+            throttle(*args)
+            limited.set()
+
+        with patch('backend.llm.client._urlopen', side_effect=send), \
+                patch('backend.llm.transport_recovery.retry_after_seconds', return_value=.08) as delay, \
+                patch.object(client._transport, 'throttle', side_effect=pause):
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                first = pool.submit(review, 'First')
+                self.assertTrue(limited.wait(1))
+                others = [pool.submit(review, name) for name in ('Second', 'Third')]
+                for future in [first, *others]:
+                    self.assertEqual(future.result(timeout=2), ([], False))
+        delay.assert_called_once_with('1')
+        self.assertEqual(len(calls), 4)
+        self.assertGreaterEqual(calls[1][1] - calls[0][1], .075)
+        self.assertEqual(sum('First' in prompt for prompt, _ in calls), 2)
+
+    def test_persistent_rate_limit_is_bounded_and_keeps_retry_after(self):
+        client = LLMClient(provider='intranet', api_key='', retries=2)
+        client._transport.cooldown = 0
+        with patch('backend.llm.client._urlopen', side_effect=HTTPError(
+                'http://localhost', 429, 'Limited', {}, None)) as send:
+            with self.assertRaises(LLMRequestFailed):
+                client.chat_json('fixture')
+            self.assertEqual(send.call_count, 3)
+            self.assertTrue(client.transport_exhausted())
+        client = LLMClient(provider='intranet', api_key='', retries=2)
+        with patch('backend.llm.client._urlopen', side_effect=HTTPError(
+                'http://localhost', 429, 'Limited', {'Retry-After':'300'}, None)) as send:
+            with self.assertRaises(LLMRequestFailed):
+                client.chat_json('fixture')
+            self.assertEqual(send.call_count, 1)
+
     def test_response_timeouts_do_not_resend_and_recovery_keeps_the_reason(self):
         client = LLMClient(provider='intranet', api_key='')
         client._transport.cooldown = 0
@@ -236,6 +291,27 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(stats['model_status'], 'complete')
         self.assertEqual(findings, [])
 
+    def test_combined_batches_retry_only_missing_id_and_skip_protected_addresses(self):
+        from backend.document_translation_policy import combined_processing
+        source, answers = self.document()
+        doc = Document(source)
+        for paragraph, text in zip(doc.paragraphs, answers.values()):
+            paragraph.text = text
+        doc.add_paragraph('https://example.org/docs')
+        doc.save(source)
+        segments = extract(str(source))
+        model = BatchFixture(omit=segments[2].id)
+        progress = []
+        with combined_processing(True):
+            findings, stats = check_segments(segments, Glossary([]), client=model,
+                                             progress=lambda done,total,*_:progress.append(done))
+        self.assertEqual(model.batch_calls, 2)
+        self.assertEqual(model.calls, 3)
+        self.assertEqual(stats['judged'], len(answers))
+        self.assertEqual(stats['model_status'], 'complete')
+        self.assertEqual(progress, list(range(len(answers)+1)))
+        self.assertEqual(findings, [])
+
     def test_batch_review_cannot_move_a_finding_to_another_paragraph(self):
         from backend.matcher.batch import review_batch
         segments = [Segment(str(i), 'test.pptx', text, f'slide1/shape{i}/p0', slide=1)
@@ -394,7 +470,11 @@ class CheckpointTests(unittest.TestCase):
         self.glossary=Glossary([])
 
     def client(self,model='fixture'):
-        return LLMClient(provider='compatible',base_url='http://127.0.0.1:1/v1',model=model,api_key='',retries=0)
+        client = LLMClient(provider='compatible',base_url='http://127.0.0.1:1/v1',model=model,api_key='',retries=0)
+        # These fixtures count translation and proofreading calls only. A
+        # batch-capable client also submits a separate Word layout request.
+        client.supports_document_batches = False
+        return client
 
     def translate(self,client):
         return translate_file(str(self.source),self.glossary,None,client=client,workers=1,cancel=getattr(client,'cancel',None))
@@ -576,6 +656,31 @@ class CheckpointTests(unittest.TestCase):
         self.assertNotEqual(first['result']['outputs'][0]['path'],second['result']['outputs'][0]['path'])
         self.assertEqual(self.source.read_bytes(),before)
         self.assertEqual(len(list((self.root/'output').glob('*.docx'))),2)
+
+    def test_combined_stops_before_review_when_recovery_probe_fails(self):
+        from backend import workflow
+        client = self.client()
+        client._transport.cooldown = 0
+        job = {'id':'offline-probe', 'kind':'translate_review', 'status':'running',
+               'percent':0, 'error':'', 'cancel':threading.Event()}
+        options = {'kind':'translate_review', 'paths':[str(self.source)], 'workers':1,
+                   'combined_output':'final', '_automatic_combined':True, '_client':client}
+        def send(*args, **kwargs):
+            if not client._transport.epoch:
+                return reply({'translation':'Brightness 500 nits'})
+            raise HTTPError('http://localhost', 503, 'Unavailable', {}, None)
+
+        with patch('backend.workflow.store.load_glossary', return_value=self.glossary), \
+                patch('backend.llm.client._urlopen', side_effect=send), \
+                patch('backend.workflow.auto_review') as review:
+            workflow.run(job, options)
+        review.assert_not_called()
+        self.assertEqual(job['status'], 'partial')
+        self.assertTrue(job['can_resume'])
+        output = job['result']['outputs'][0]
+        self.assertTrue(output['draft_pending'])
+        self.assertEqual([p.text for p in Document(output['path']).paragraphs],
+                         ['Brightness 500 nits', '支持图像处理'])
 
     def test_combined_resume_repairs_only_remaining_text_in_the_saved_draft(self):
         from backend import history, workflow

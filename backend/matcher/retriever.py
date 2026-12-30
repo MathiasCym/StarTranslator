@@ -16,6 +16,7 @@ exact/case/variant/fuzzy 判错逻辑已全部删除，只保留召回能力，
 """
 import re
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 from ..glossary.loader import Glossary
 from ..models import Candidate, GlossaryEntry
@@ -37,6 +38,7 @@ def _similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, _normalize(a), _normalize(b)).ratio()
 
 
+@lru_cache(maxsize=16384)
 def _form_pattern(form: str) -> re.Pattern:
     """带词边界的模式。
 

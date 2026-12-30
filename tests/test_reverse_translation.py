@@ -37,6 +37,8 @@ class Model(LLMClient):
         self.provider='compatible';self.base_url='http://127.0.0.1:1/v1';self.model='reverse-fixture';self.api_format='openai'
         self.calls=[];self.suggestions=suggestions
     def chat_json(self, prompt, system='', **options):
+        from backend.replacer.word_layout import LAYOUT_REVIEW
+        if system==LAYOUT_REVIEW:return {'items':[]}
         self.calls.append((prompt,system))
         data=json.loads(prompt)
         if '复核' in system and '"ok"' in system:return {'ok':True,'issues':[]}
@@ -266,6 +268,36 @@ class ReverseTests(unittest.TestCase):
         self.assertFalse(list(self.root.glob('*_checked.docx')))
         self.assertEqual(__import__('backend.history',fromlist=['record']).record(job['id'])['status'],'partial')
         self.assertIn('The warranty applies only to indoor displays.',Document(source).paragraphs[1].text)
+
+    def test_standalone_chinese_review_preserves_approved_terms_and_bilingual_labels(self):
+        from backend.models import GlossaryEntry
+        from backend.reverse_translation import check_segments
+        glossary = Glossary([GlossaryEntry('工作模式', 'operating mode', priority=1),
+                             GlossaryEntry('动态范围', 'DR', priority=1)])
+        source = self.root/'target.docx'
+        doc = Document()
+        for line in ('切换工作模式', '检查工作模式', 'DR动态范围', '设备正常。。'):
+            doc.add_paragraph(line)
+        doc.save(source)
+
+        class Local(Model):
+            def chat_json(self, prompt, system='', **options):
+                data = json.loads(prompt)
+                if '术语待核对' in data:
+                    raise AssertionError('An abbreviation in a Chinese original is not a translation request')
+                self.calls.append(data)
+                original = data['中文译文']
+                replacement = {'切换工作模式':'切换operating mode', '检查工作模式':'检查设置',
+                               '设备正常。。':'设备正常。'}.get(original)
+                return {'reviewed':True, 'suggestions':[
+                    {'kind':'format' if original.endswith('。') else 'term', 'original':original,
+                     'replacement':replacement, 'reason':'核对'}] if replacement else []}
+
+        model = Local()
+        findings, stats = check_segments(extract(source), glossary, client=model, workers=3)
+        self.assertEqual(stats['model_status'], 'complete')
+        self.assertEqual([item.suggested for item in findings], ['设备正常。'])
+        self.assertTrue(all('operating mode' not in str(data['术语']) for data in model.calls))
 
     def test_chinese_review_accepts_only_uniquely_locatable_substring(self):
         from backend.reverse_translation import check_segments

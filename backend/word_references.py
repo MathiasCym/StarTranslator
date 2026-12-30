@@ -53,6 +53,44 @@ def _replace_tail(nodes, start, value):
         offset=end
 
 
+def restore_toc_targets(raw, targets):
+    """Repair only missing or misplaced empty bookmarks used exclusively by the TOC."""
+    root = etree.fromstring(raw, etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False))
+    paragraphs = list(root.iter(Q+'p'))
+    starts = list(root.iter(Q+'bookmarkStart'))
+    ids = [int(n.get(Q+'id')) for n in starts if n.get(Q+'id','').isdigit()]
+    next_id = max(ids, default=0) + 1
+    dirty = False
+    for name, index in targets.items():
+        if not 0 <= index < len(paragraphs):
+            continue
+        heading = paragraphs[index]
+        active = [n for n in root.iter(Q+'hyperlink') if n.get(Q+'anchor') == name]
+        if len(active) != 1 or not any(n.tag == Q+'sdt' for n in active[0].iterancestors()):
+            continue
+        if any(name in (n.text or '') for n in root.iter(Q+'instrText')):
+            continue
+        matches = [n for n in starts if n.get(Q+'name') == name]
+        if len(matches) > 1:
+            continue
+        if matches:
+            begin = matches[0]
+            if begin.getparent() is heading:
+                continue
+            end = begin.getnext()
+            if end is None or end.tag != Q+'bookmarkEnd' or end.get(Q+'id') != begin.get(Q+'id'):
+                continue
+        else:
+            begin = etree.Element(Q+'bookmarkStart', {Q+'id':str(next_id), Q+'name':name})
+            end = etree.Element(Q+'bookmarkEnd', {Q+'id':str(next_id)})
+            next_id += 1
+        position = int(heading.find(Q+'pPr') is not None)
+        heading.insert(position, begin)
+        heading.insert(position + 1, end)
+        dirty = True
+    return etree.tostring(root,encoding='UTF-8',xml_declaration=True,standalone=True) if dirty else raw
+
+
 def protect_parts(parts):
     """Return only safe XML changes, plus non-fatal input-quality warnings."""
     parser=etree.XMLParser(resolve_entities=False,no_network=True,load_dtd=False)

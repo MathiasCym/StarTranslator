@@ -32,7 +32,12 @@ class Model(LLMClient):
   self.provider='compatible';self.base_url='http://127.0.0.1:1/v1';self.model='multilingual-contract-fixture';self.api_format='openai'
   self.target=target;self.requests=[];self.translations=0;self.cancel_after=cancel_after
  def chat_json(self,prompt,system='',**options):
+  from backend.replacer.word_layout import LAYOUT_REVIEW
+  if system==LAYOUT_REVIEW:return {'items':[]}
   self.requests.append((prompt,system));payload=json.JSONDecoder().raw_decode(prompt)[0]
+  if '待译段落' in payload:
+   self.translations+=len(payload['待译段落'])
+   return {'items':[{'id':item['id'],'translation':self.target} for item in payload['待译段落']]}
   if '本段待校对文字' in payload:
    return {'reviewed':True,'suggestions':[{'kind':'format','original':'TEST TEST','replacement':'TEST','reason':'删除重复单词'}] if 'TEST TEST' in payload['本段待校对文字'] else []}
   if '待译原文' in payload:
@@ -80,6 +85,33 @@ class DocumentLanguageTests(unittest.TestCase):
   for value in (None,{},'x','en-US>en-US','en-US>fr-FR'):
    with self.assertRaises(ValueError):languages.pair(value)
 
+ def test_all_document_directions_share_word_layout_review(self):
+  from itertools import permutations
+  from docx import Document
+  from backend.translation import translate_file
+  from backend.replacer.word_layout import LAYOUT_REVIEW
+  samples={'en-US':('Connect the cable. ','Check the indicator.'),
+           'zh-CN':('连接线缆。','检查指示灯。'),
+           'zh-Hant-TW':('連接纜線。','檢查指示燈。'),
+           'ja-JP':('ケーブルを接続します。','ランプを確認します。'),
+           'ko':('케이블을 연결합니다. ','표시등을 확인합니다.')}
+  class LayoutModel(Model):
+   def chat_json(self,prompt,system='',**options):
+    if system==LAYOUT_REVIEW:
+     self.requests.append((prompt,system))
+     return {'items':[{'id':0,'break_before':[samples[dst][1]]}]}
+    if 'people' in system:return {'people':[]}
+    if '【待译原文】' in prompt:return {'text':self.target,'translation':self.target}
+    return super().chat_json(prompt,system,**options)
+  for src,dst in permutations(samples,2):
+   with self.subTest(src=src,dst=dst):
+    path=self.source('.docx',''.join(samples[src]),src+'_'+dst)
+    model=LayoutModel(''.join(samples[dst]))
+    result=translate_file(path,Glossary([]),None,str(self.root/'output'),client=model,
+                          workers=1,direction=languages.direction(src,dst))
+    self.assertEqual(sum(system==LAYOUT_REVIEW for _,system in model.requests),1)
+    self.assertEqual(Document(result['path']).paragraphs[0].text.splitlines(),list(samples[dst]))
+
  def test_japanese_report_and_ppt_use_consistent_prose_and_preserve_short_fields(self):
   from docx import Document
   from pptx import Presentation
@@ -121,13 +153,14 @@ class DocumentLanguageTests(unittest.TestCase):
   from backend.translation import translate_file
   path=self.source('.pptx',SAMPLES['zh-CN'])
   deck=Presentation(path);slide=deck.slides[0]
-  specs=[('B','it'),('HZ',),('30000+Hz',),('10bit / 12bit',)]
+  specs=[('B','it'),('HZ',),('30000+Hz',),('10bit / 12bit',),
+         ('P0.78 / P0.94 / P1.56；','4K / FHD'),('CVHA、CVCA；LASA / LASB',)]
   for pieces in specs:
    box=slide.shapes.add_textbox(Inches(2),Inches(2),Inches(4),Inches(2))
    for index,piece in enumerate(pieces):
     run=box.text_frame.paragraphs[0].add_run()
     run.text=piece;run.font.size=Pt(166 if len(piece)<4 else 18);run.font.bold=index==0
-  originals=[etree.tostring(box._element,method='c14n') for box in list(slide.shapes)[-4:]]
+  originals=[etree.tostring(box._element,method='c14n') for box in list(slide.shapes)[-len(specs):]]
   deck.save(path)
   class EnglishModel(Model):
    def chat_json(self,prompt,**options):
@@ -138,8 +171,101 @@ class DocumentLanguageTests(unittest.TestCase):
     result=translate_file(path,Glossary([]),None,output_dir=self.root,
         direction=languages.direction('zh-CN',language),client=fixture(SAMPLES[language]),workers=1,defer_visual=True)
     self.assertEqual(result['untranslated'],0)
-    boxes=list(Presentation(result['path']).slides[0].shapes)[-4:]
+    boxes=list(Presentation(result['path']).slides[0].shapes)[-len(specs):]
     self.assertEqual([etree.tostring(box._element,method='c14n') for box in boxes],originals)
+
+ def test_model_lists_are_not_untranslated_clauses_or_prose(self):
+  from backend.parameter_notation import is_model_list
+  from backend.text_languages import validate
+  for label in ('P0.78 / P0.94 / P1.56；4K / FHD','CVHA、CVCA；LASA / LASB',
+                'CVT8-5GS / CVT8-5GM','IP50 / IP20','LSCB、LSGA、LSBE'):
+   self.assertTrue(is_model_list(label))
+   for dst in ('zh-Hant-TW','en-US','ja-JP','ko'):
+    validate(label,label,'zh-CN',dst,document=True)
+  for prose in ('P0.78 / P0.94 / P1.25；HDR','P0.78 / P0.94；建议选用4K',
+                'CVHA、CVCA；适用于室内','POWER / INPUT / OUTPUT','ON / OFF',
+                'Use CVHA; select LASA','4K / FHD；설정','CVHA、CVCA；画面設定'):
+   self.assertFalse(is_model_list(prose))
+  with self.assertRaises(ValueError):
+   validate('建议选用4K；支持HDR','建议选用4K；支持HDR','zh-CN','zh-Hant-TW',document=True)
+
+ def test_chinese_style_alignment_uses_exact_model_text_or_falls_back(self):
+  from backend.offline_translation import aligned_chinese_runs
+  for src,dst,first,second,expected in [
+    ('zh-CN','zh-Hant-TW','控制器','参数','控制器引數'),
+    ('zh-Hant-TW','zh-CN','控制器','參數','控制器参数')]:
+   groups=[{'id':0,'text':first},{'id':1,'text':second}]
+   model=Model(expected)
+   runs=documents.mapped(model,first+second,groups,{},src,dst,threading.Event(),'','faithful')
+   self.assertEqual(''.join(r['text'] for r in runs),expected)
+   self.assertEqual([r['id'] for r in runs],[0,1])
+   self.assertEqual(len(model.requests),1)
+  split=[{'id':0,'text':'软'},{'id':1,'text':'件'}]
+  self.assertIsNone(aligned_chinese_runs(split,'軟體','zh-CN','zh-Hant-TW'))
+  self.assertIsNone(aligned_chinese_runs(groups,'控制器參數','zh-CN','zh-Hant-TW'))
+  self.assertIsNone(aligned_chinese_runs(groups,expected,'zh-Hant-TW','ja-JP'))
+
+ def test_chinese_workflow_keeps_context_even_for_whole_labels(self):
+  ref={'entries':[{'terms':{'zh-CN':'视频源','zh-Hant-TW':'視訊來源'}}]}
+  with patch('backend.glossary.catalog.effective',return_value=ref):
+   for mode,source,expected,requests in [
+    ('translate_review','视频源','視訊來源',1),
+    ('translate_review','视频源已连接。','視訊來源已連接。',1),
+    ('translate','视频源','影片源',1)]:
+    path=self.source('.docx',source,mode+str(requests)+str(len(source)))
+    model=Model(expected)
+    job=self.job(self.options(path,'zh-CN','zh-Hant-TW',mode),model)
+    self.assertEqual(job['status'],'complete',job.get('error'))
+    self.assertEqual(model.translations,requests)
+    self.assertIn(expected,[s.text for s in extract(job['result']['outputs'][0]['path'])])
+
+ def test_chinese_batch_preserves_context_and_retries_only_bad_items(self):
+  class BatchModel(Model):
+   def chat_json(inner,prompt,system='',**options):
+    data=json.JSONDecoder().raw_decode(prompt)[0]
+    if '待译段落' not in data:return super().chat_json(prompt,system,**options)
+    inner.requests.append((prompt,system))
+    items=data['待译段落']
+    self.assertEqual([row['待译原文'] for row in items],['项目','时间','培训内容','视频源'])
+    context=data['语境'][items[0]['语境编号']]
+    self.assertIn('培训内容',context)
+    self.assertNotIn('项目',context)
+    return {'items':[{'id':'3','translation':'視訊來源'},{'id':'0','translation':'項目'},
+                     {'id':'1','translation':'時間'},{'id':'2','translation':'培訓內容'},
+                     {'id':'2','translation':'訓練內容'}]}
+  path=test_checkpoint_process.CheckpointProcessTests.source(self,self.root,'.docx',['项目','时间','培训内容','视频源'])
+  model=BatchModel('培訓內容')
+  job=self.job(self.options(path,'zh-CN','zh-Hant-TW','translate'),model)
+  self.assertEqual(job['status'],'complete',job.get('error'))
+  self.assertEqual(len(model.requests),2)
+  self.assertEqual(model.translations,1)
+  self.assertEqual([s.text for s in extract(job['result']['outputs'][0]['path']) if s.editable],
+                   ['項目','時間','培訓內容','視訊來源'])
+
+ def test_chinese_brand_script_survives_review_and_final_export(self):
+  class BrandModel(Model):
+   def chat_json(self,prompt,system='',**options):
+    if '本段待校对文字' in prompt:
+     return {'reviewed':True,'suggestions':[{'kind':'term','original':'光远','replacement':'光遠','reason':'保留品牌原文'}]}
+    return super().chat_json(prompt,system,**options)
+  path=self.source('.pptx','光遠與錼創科技 (PlayNitride) 合作。')
+  model=BrandModel('光远与錼创科技 (Playnitride) 合作。')
+  job=self.job(self.options(path,'zh-Hant-TW','zh-CN'),model)
+  self.assertEqual(job['status'],'complete',job.get('error'))
+  output=job['result']['outputs'][0]
+  self.assertTrue(output['auto_exported'])
+  self.assertEqual(output['review_items'],[])
+  self.assertIn('光远与镎创科技 (PlayNitride) 合作。',[s.text for s in extract(output['path'])])
+
+ def test_brand_spelling_and_protected_literals(self):
+  from backend.name_consistency import brand_spellings, canonical_text
+  brands=brand_spellings(['PlayNitride NovaStar','NOVASTAR'])
+  for dst in languages.LANGUAGES:
+   self.assertEqual(canonical_text('playnitride NOVASTAR',dst,brands),'PlayNitride NOVASTAR')
+  protected=' https://example.com/光遠/playnitride `光遠`'
+  self.assertEqual(canonical_text('光遠'+protected,'zh-CN',brands),'光远'+protected)
+  self.assertEqual(canonical_text('光远','zh-Hant-TW'),'光遠')
+  self.assertEqual(canonical_text('光遠','ja-JP'),'光遠')
 
  def test_extended_eighteen_pairs_six_formats_combined_review_final_save(self):
   for src,source in SAMPLES.items():
@@ -430,6 +556,47 @@ class DocumentLanguageTests(unittest.TestCase):
     self.assertTrue(repair_prompts)
     self.assertTrue(all(('【日语文体】' in system)==(target=='ja-JP') for system in repair_prompts))
     self.assertEqual(path.read_bytes(),before)
+
+ def test_saved_specifications_clear_only_proven_stale_markers_on_resume(self):
+  from backend.glossary.store import fingerprint
+  from backend.document_translation_core import reconcile_preserved_fields
+  from copy import deepcopy
+  labels=['P0.78 / P0.94 / P1.56；4K / FHD','CVHA、CVCA；LASA / LASB','设备尚未连接。']
+  path=test_checkpoint_process.CheckpointProcessTests.source(self,self.root,'.pptx',labels)
+  segments=[s for s in extract(str(path)) if s.editable]
+  items=[{'locator':s.locator,'source_text':s.text,'translation':s.text,'retained_source':True,
+          'reason':'模型返回了原文'} for s in segments]
+  draft={'path':str(path),'source':str(path),'total':3,'translated':0,'untranslated':3,'needs_review':3,
+         'review_items':items,'status':'needs_review','translation_complete':False,
+         'output_audit':{'status':'partial','issues':[{'locator':s.locator,'kind':'untranslated'} for s in segments]}}
+  original=fingerprint(path)
+  _,paragraphs,_=documents.open_office(str(path))
+  by_locator={loc:p for loc,p,*_ in paragraphs}
+  audit=documents.audit_saved(str(path),by_locator,pending=items[:1],repaired=items[1:])
+  self.assertEqual([i['locator'] for i in audit['issues']],[segments[2].locator])
+  with patch('backend.workflow.repair_pending_in_review') as repair:
+   updated,cleared=workflow.repair_resumed_draft({'cancel':threading.Event()},{},deepcopy(draft),None,None)
+   self.assertEqual([f.found_text for f in repair.call_args.args[0]['local']['findings']],[labels[2]])
+  self.assertEqual(cleared,{s.locator for s in segments[:2]})
+  self.assertEqual(updated['untranslated'],1)
+  self.assertFalse(updated['translation_complete'])
+  self.assertEqual(updated['output_audit']['status'],'partial')
+  self.assertEqual(fingerprint(path),original)
+  for change in [{'source_text':'CVHA、CVCA；LASA / LASC'},{'translation':''},{'image':True},
+                 {'partial_translation':True},{'unresolved_fragments':[{}]},{'locator':'slide99/shape0/p0'}]:
+   with self.subTest(change=change):
+    old={**draft,'review_items':[{**items[1],**change}]}
+    self.assertFalse(reconcile_preserved_fields(old,segments))
+  draft['review_items']=items[:2]
+  draft['output_audit']['issues']=draft['output_audit']['issues'][:2]
+  draft.update(total=2,untranslated=2,needs_review=2)
+  with patch('backend.workflow.repair_pending_in_review') as repair:
+   updated,cleared=workflow.repair_resumed_draft({'cancel':threading.Event()},{},draft,None,None)
+   repair.assert_not_called()
+  self.assertTrue(updated['translation_complete'])
+  self.assertEqual(updated['status'],'complete')
+  self.assertEqual(updated['output_audit']['issues'],[])
+  self.assertEqual(updated['translated'],0)
 
  def test_saved_ppt_audit_keeps_an_unchanged_repair_location_pending(self):
   source='设备已经连接，但系统仍未成功启动。'

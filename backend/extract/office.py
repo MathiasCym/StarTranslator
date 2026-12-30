@@ -12,11 +12,11 @@ from ..document_input import validate_document_input
 from ..replacer.text_runs import text_runs, editable_paragraph
 
 
-def open_office(path):
+def open_office(path, *, font_scan=False):
     validate_document_input(path)
     if Path(path).suffix.lower() not in {'.docx', '.pptx'}:
         from ..formats import open_text_document
-        return open_text_document(path)
+        return open_text_document(path, font_scan=font_scan)
     paragraphs, blocked, seen, layouts = [], [], set(), {}
     if Path(path).suffix.lower() == '.docx':
         document = Document(path)

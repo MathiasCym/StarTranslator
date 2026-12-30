@@ -14,14 +14,14 @@ from .text_integrity import command_literal
 from .translation import check_cancel
 
 
-def target_glossary(glossary, language):
+def target_glossary(glossary, language, reference=None):
     if language == 'en-US':
         # Keep all known valid forms for ambiguity detection. Only confirmed
         # standards may be applied without a user's review.
         return Glossary([entry if entry.priority == 1 else replace(entry, wrong_variants=[])
                          for entry in glossary.entries])
     entries = []
-    for row in catalog.effective()['entries']:
+    for row in (reference if reference is not None else catalog.effective())['entries']:
         terms = row['terms']
         target = terms.get(language)
         if not target:
@@ -44,27 +44,38 @@ def review(output, glossary, cancel, progress):
     eligible = [s for s in segments if s.editable and s.locator not in unfinished
                 and not command_literal(s.text) and not is_fixed_pptx_parameter(s)]
     check_cancel(cancel)
-    progress(0, len(eligible), '正在核对本机词库中的已知错译')
+    progress(0, len(eligible), '正在对照原文核对本机术语')
     warnings = []
     try:
-        terms = target_glossary(glossary, target)
+        reference = catalog.effective()
     except ValueError as error:
         warnings.append(str(error))
-        terms = Glossary([])
-    findings = check_rules(eligible, terms)
+        reference = {}
+    terms = target_glossary(glossary, target, reference)
     consistency = []
-    if (source, target) == ('zh-CN','en-US') and output.get('comparison_id'):
+    sources = {}
+    if output.get('comparison_id'):
         sources = comparison.aligned_sources(output['comparison_id'],eligible,path,before)
-        if sources:
-            reviewed = {(f.segment_id,f.found_text.casefold()) for f in findings}
-            consistency = [f for f in check_consistency(eligible,terms,aligned_sources=sources,confirmed_short_only=True)
-                           if (f.segment_id,f.found_text.casefold()) not in reviewed]
+    findings = check_rules(eligible, terms, aligned_sources=sources if (source, target) == ('zh-CN','en-US') else None)
+    if sources and (source, target) == ('zh-CN','en-US'):
+        reviewed = {(f.segment_id,f.found_text.casefold()) for f in findings}
+        consistency = [f for f in check_consistency(eligible,terms,aligned_sources=sources,confirmed_short_only=True)
+                       if (f.segment_id,f.found_text.casefold()) not in reviewed]
     if target != 'en-US':
         # A matched substring in CJK prose may be part of a different term.
         # A complete field can be corrected without guessing a word boundary.
         fields = {segment.id: segment.text.strip().casefold() for segment in eligible}
         findings = [finding for finding in findings
                     if fields[finding.segment_id] == finding.found_text.casefold()]
+    unresolved = []
+    if sources:
+        from .offline_terms import paired_terms
+        from .offline_translation import translate, ready
+        packs = ready(source, target)
+        paired, unresolved = paired_terms(eligible, sources, glossary, reference, source, target,
+            findings+consistency, lambda value: translate(value, source, target, packs, cancel))
+        findings.extend(paired)
+        output['terminology_pending'] = unresolved
     check_cancel(cancel)
     progress(len(eligible), len(eligible), '离线术语校对完成')
     status = 'partial' if warnings else 'complete'

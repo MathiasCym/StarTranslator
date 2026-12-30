@@ -399,8 +399,6 @@ main { min-height: 0; padding-top: 14px; }
 .reference-panel .filelist { margin-top: 8px; }
 .task-options { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
 .task-option-row { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
-.output-row { display: flex; gap: 10px; align-items: center; font-size: 16px; color: var(--fg2); }
-.output-row input { flex: 1; min-width: 0; }
 input:not([type=checkbox]), textarea, select { background: var(--bg3); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; font: inherit; font-size: 16px; }
 input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
 .filelist .file-copy { flex: 1; min-width: 0; }
@@ -502,8 +500,7 @@ table.grid textarea { min-width: 180px; white-space: pre-wrap; line-height: 1.5;
 /* 1.4.10: bounded content areas keep modal actions visible at smaller heights. */
 .btn { flex-shrink: 0; white-space: nowrap; }
 .panel-head { gap: 12px; flex-wrap: wrap; }
-.modal-card .panel-head h3 { display: flex; align-items: center; gap: 9px; margin: 0; }
-.modal-card > .panel-head, .modal-card > .actions { flex-shrink: 0; }
+.modal-card > .actions { flex-shrink: 0; }
 .actions { flex-wrap: wrap; align-items: center; }
 .model-body { display: grid; grid-template-columns: minmax(270px, .85fr) minmax(0, 1.3fr); gap: 20px; min-height: 0; flex: 1; overflow: hidden; }
 .model-body .profile-block { margin: 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 10px; }

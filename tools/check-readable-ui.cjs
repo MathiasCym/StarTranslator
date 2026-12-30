@@ -112,6 +112,7 @@ server.listen(0,'127.0.0.1',async()=>{
   assert.deepEqual(ignored,['2.0.7']);assert.equal(notices,1);assert.equal(await run("$('updateNoticeDialog').open"),false);result.checks.push('daily notice deferred on model settings; plain text; version opt-out')
   const directionState=()=>run("({mode:state.mode,value:$('documentDirection').value,label:$('documentDirectionLabel').textContent,options:[...$('documentDirection').options].map(o=>o.textContent)})")
   const documentNames=['简体中文','英语','繁体中文','日语','韩语']
+  await run("state.direction='zh-en';state.checkDirection='zh-en';localStorage.setItem('nova.direction',state.direction);localStorage.setItem('nova.checkDirection',state.checkDirection)")
   await run("$('modeCheck').click()")
   assert(await run("$('runBtn').matches('.primary:not(.ghost)') && $('runCombined').hidden"))
   assert.deepEqual(await directionState(),{mode:'check',value:'zh-en',label:'校对语言',options:documentNames})
@@ -120,13 +121,13 @@ server.listen(0,'127.0.0.1',async()=>{
   await desktop.reload();await wait(500)
   assert.equal((await directionState()).mode,'translate')
   const translationPair=()=>run("({source:$('documentSource').value,target:$('documentTarget').value,direction:state.direction,sourceOptions:[...$('documentSource').options].map(o=>o.textContent),targetOptions:[...$('documentTarget').options].map(o=>o.textContent),checkHidden:$('documentCheckLanguage').hidden,pairHidden:$('documentTranslationLanguages').hidden})")
-  assert.deepEqual(await translationPair(),{source:'en-US',target:'zh-CN',direction:'en-zh',sourceOptions:documentNames,targetOptions:documentNames,checkHidden:true,pairHidden:false})
+  assert.deepEqual(await translationPair(),{source:'zh-CN',target:'en-US',direction:'zh-en',sourceOptions:documentNames,targetOptions:documentNames,checkHidden:true,pairHidden:false})
   for(const direction of ['en-US>zh-Hant-TW','zh-CN>ja-JP','ja-JP>ko']) {
    const [src,dst]=direction.split('>')
    await run(`$('documentSource').value=${JSON.stringify(src)};$('documentSource').dispatchEvent(new Event('change'));$('documentTarget').value=${JSON.stringify(dst)};$('documentTarget').dispatchEvent(new Event('change'))`)
    assert.equal((await translationPair()).direction,direction)
    await run("setMode('check')")
-   const check=await directionState();assert.equal(check.options.length,5);assert.equal(check.label,'校对语言');assert(check.options.every(value=>!value.includes('→')))
+   const check=await directionState();assert.equal(check.options.length,5);assert.equal(check.label,'校对语言');assert.equal(check.value,'en-zh');assert(check.options.every(value=>!value.includes('→')))
    await run("setMode('translate')")
    assert.equal((await translationPair()).direction,direction)
   }
@@ -136,7 +137,7 @@ server.listen(0,'127.0.0.1',async()=>{
   await desktop.reload();await wait(500)
   assert.equal((await translationPair()).direction,'ko>ja-JP')
   await run("$('documentSource').value='zh-CN';$('documentSource').dispatchEvent(new Event('change'));$('documentTarget').value='en-US';$('documentTarget').dispatchEvent(new Event('change'))")
-  assert.equal((await directionState()).value,'zh-en')
+  assert.equal((await directionState()).value,'en-zh')
   result.checks.push('separate source/target selectors, invalid self-pair guard, swap, persisted reload and independent proofreading language agree')
   await run("state.files=['C:/qa/offline.pptx'];$('documentEngineOffline').click()")
   assert.equal(await run("$('documentOfflineNotice').hidden"),false)
@@ -266,12 +267,15 @@ server.listen(0,'127.0.0.1',async()=>{
    await run("state.files=Array.from({length:12},(_,i)=>'C:/qa/多文件布局测试文档'+(i+1)+'.pptx');state.references=['C:/qa/参考材料.docx'];renderFiles();$('referencesPanel').open=true")
    await wait(100);const loaded=await layout();result.checks.push({loaded});assert.equal(loaded.horizontal,0,JSON.stringify(loaded));assert(loaded.mainScroll<3,JSON.stringify(loaded));assert(loaded.run.bottom<=loaded.height,JSON.stringify(loaded));assert(loaded.asideScroll<3,JSON.stringify(loaded))
    const before=await run("$('runBtn').getBoundingClientRect().top")
-   await run("$('translationHelpButton').focus();$('translationHelpButton').click()");await wait(100)
+   await run("document.querySelector('[data-ppt-settings]').click();$('translationHelpButton').focus();$('translationHelpButton').click()");await wait(100)
    assert.equal(await run("$('translationHelp').open"),true);assert.equal(await run("$('runBtn').getBoundingClientRect().top"),before)
    const help=await run("(()=>{const r=$('translationHelp').getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right,display:getComputedStyle($('translationHelp')).display,hit:document.elementFromPoint(r.left+50,r.top+50)?.outerHTML.slice(0,200)}})()");result.checks.push({help});assert(help.bottom-help.top>100&&help.bottom-help.top<600&&help.top>=0&&help.bottom<=h,JSON.stringify(help))
    if(w===1280)await snap('help-208')
    desktop.webContents.sendInputEvent({type:'keyDown',keyCode:'Escape'});desktop.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});await wait(100)
-   assert.equal(await run("$('translationHelp').open"),false);assert.equal(await run("document.activeElement.id"),'translationHelpButton')
+   assert.equal(await run("$('translationHelp').open"),false)
+   const helpReturn = await run("({open:!$('pptModal').hidden, focus:document.activeElement.id, tag:document.activeElement.tagName, hidden:$('translationOptions').hidden})")
+   assert.equal(helpReturn.focus,'translationHelpButton',JSON.stringify(helpReturn))
+   await run("$('applyPptSettings').click()");await wait(100)
    await snap('home-208-'+w)
   }
   await setViewport(1024,700);await run("$('openModel').click()");await wait(300)
@@ -301,6 +305,7 @@ server.listen(0,'127.0.0.1',async()=>{
    await run(`(async()=>{$('lexiconLanguage').value=${JSON.stringify(language)};await $('lexiconLanguage').onchange()})()`)
    assert.equal(await run("$('lexiconLanguage').value"),language)
    assert.equal(await run("$('termZh').readOnly"),true)
+   assert.equal(await run("!$('suggestVariants').disabled"),true)
    assert.equal(await run("['openTeamSync','importTerms','exportTerms'].every(id=>!$(id).disabled)"),true)
    assert.equal(await run("$('termLanguageReference').textContent.includes('英文参考')"),false)
    assert.equal(await run("$('termEn').value.length>0"),true,'Actual official target should appear immediately')
@@ -493,7 +498,52 @@ server.listen(0,'127.0.0.1',async()=>{
   await picker.webContents.executeJavaScript("document.getElementById('pickerCancel').click()");await chosen
   result.checks.push('report controls fit compact windows; file picker keeps at least eight visible rows')
   await setViewport(1280,820)
-  await run("$('translationHelpButton').click();state.files=['C:/qa/sample.pdf'];renderFiles()");await wait(150);assert.equal(await run("$('translationHelp').open"),false)
+  await run("state.files=['C:/qa/sample.pptx'];renderFiles();document.querySelector('[data-ppt-settings]').click();$('translationHelpButton').click();state.files=['C:/qa/sample.pdf'];renderFiles()");await wait(150);assert.equal(await run("$('translationHelp').open"),false)
+  assert.equal(await run("$('pptModal').hidden"),true)
+  await run("state.files=['C:/qa/first.pdf','C:/qa/second.pdf','C:/qa/sample.pptx','C:/qa/sample.docx'];renderFiles()")
+  assert(await run(`[...document.querySelectorAll('[data-pdf-settings]')].every(button => {
+    const icon=button.querySelector('.action-icon')
+    const peer=document.querySelector('[data-ppt-settings] .action-icon')
+    return icon?.querySelector('use').getBBox().width>0 && icon.clientWidth===peer.clientWidth &&
+      icon.clientHeight===peer.clientHeight && getComputedStyle(icon).pointerEvents==='none'
+  })`))
+  await snap('pdf-settings-button')
+  await run("document.querySelector('[data-pdf-settings=\"0\"]').click()")
+  assert(await run("!$('pdfModal').hidden && !$('pdfFontSettings').hidden && $('pdfTranslationOptions').hidden"))
+  await run("document.querySelector('[name=pdfOutput][value=pdf]').click()")
+  assert(await run("!$('pdfTranslationOptions').hidden && $('pdfFontSettings').hidden && document.querySelector('[name=pdfMode]:checked').value==='faithful'"))
+  await run("document.querySelector('[name=pdfMode][value=compressed]').click();$('applyPdfSettings').click();document.querySelector('[data-pdf-settings=\"1\"]').click()")
+  assert(await run("document.querySelector('[name=pdfOutput]:checked').value==='word' && document.querySelector('[name=pdfMode]:checked').value==='faithful'"))
+  await run("document.querySelector('[name=pdfOutput][value=pdf]').click();$('closePdfSettings').click();document.querySelector('[data-pdf-settings=\"0\"]').click()")
+  assert(await run("directPdf.size===1 && document.querySelector('[name=pdfMode]:checked').value==='compressed' && document.querySelector('[name=translationMode]:checked').value==='faithful'"))
+  await snap('pdf-settings')
+  await run("$('closePdfSettings').click();document.querySelector('[data-ppt-settings]').click();document.querySelector('[name=translationMode][value=compressed]').click();$('includePptNotes').checked=true;$('applyPptSettings').click();$('includeImages').checked=true;$('modeCheck').click()")
+  assert(await run("state.mode==='check' && $('imageOption').hidden"))
+  await run("$('modeImage').click()")
+  assert(await run("state.mode==='image' && !state.files.length && $('imageOption').hidden && $('runCombined').hidden"))
+  await run("addFiles(['C:/qa/sample.png']);$('openTextTranslation').click()")
+  await wait(80)
+  assert(await run("!$('textWorkspace').hidden && $('textWorkspace').querySelector('[data-image] svg')!==null"))
+  await run("$('modeTranslate').click()")
+  assert(await run("state.files.length===4 && directPdf.size===1 && pdfModes.get(state.files[0])==='compressed' && $('includeImages').checked && $('includePptNotes').checked && document.querySelector('[name=translationMode]:checked').value==='compressed' && document.querySelector('[data-ppt-settings]').textContent==='PPT 设置'"))
+  await run("$('modeImage').click()")
+  assert(await run("state.files.length===1 && state.files[0].endsWith('.png') && !$('runBtn').disabled"))
+  await snap('image-translation')
+  const preview = 'data:image/png;base64,' + fs.readFileSync(path.join(root,'renderer/assets/welcome.png')).toString('base64')
+  await run(`(async()=>{const original=callApi;callApi=async()=>({source:${JSON.stringify(preview)},path:${JSON.stringify(preview)}})
+    state.job={id:'picture-result'}
+    showTranslation({outputs:[{source:'C:/qa/sample.png',path:'C:/qa/sample_English.png',translated:1,warnings:[]}],errors:[]},false)
+    await new Promise(resolve=>setTimeout(resolve,50))
+    await Promise.all([...$('translationFiles').querySelectorAll('img')].map(i=>i.decode()))
+    callApi=original})()`)
+  assert(await run("$('translationTitle').textContent==='图片翻译完成' && $('reviewTranslation').hidden && $('finishTranslation').textContent==='返回图片翻译' && [...document.querySelectorAll('.image-pair img')].every(i=>i.naturalWidth>0 && i.clientWidth>100)"))
+  await snap('image-result')
+  await run("document.querySelector('[data-size]').click()")
+  assert(await run("document.querySelector('.image-pair').classList.contains('full-size')"))
+  await run("showWorkspace();state.job=null")
+  await run("$('modeTranslate').click();$('includeImages').checked=false")
+  await run("$('closePdfSettings').click();state.files=['C:/qa/sample.pdf'];renderFiles()")
+  result.checks.push('per-file PDF settings: Word fonts, PDF compression, cancel and mixed PPT/Word isolation')
   const progressCases=[
    {done:61,total:173,detail:'等待模型响应 3 处'},
    {done:2,total:173,detail:'等待模型响应 1 处'},
@@ -514,6 +564,10 @@ server.listen(0,'127.0.0.1',async()=>{
   result.checks.push('desktop progress shows one completed count and retains sequential/concurrent/resume/retry/validation activity')
   await run("renderJobPhase({phase:'terminology',phase_label:'术语逐项复核',stage_unit:'组',status:'running',done:4,total:10,percent:68,stage_percent:40,detail:'正在检查标准译法'})")
   assert.deepEqual(await run("[$('jobOverallPercent').textContent,$('jobStageCount').textContent,$('jobStageProgress').value]"),['68%','4 / 10 组',40])
+  for (const [phase, expected] of [['image_text','translate'], ['final_image_text','export']]) {
+    await run(`renderJobPhase({phase:'${phase}',kind:'translate_review',status:'running',stage_unit:'张'})`)
+    assert.deepEqual(await run("Array.from($('jobStages').querySelectorAll('.active[aria-current=step]'), chip => chip.dataset.phase)"),[expected])
+  }
   await run("state.job={can_resume:false};showTranslation({automatic_combined:true,automatic_summary:{applied:2},errors:[],outputs:[{path:'C:/qa/final.docx',direction:'zh-en',translated:3,auto_exported:true,auto_reviewed:true,warnings:[],review_items:[]}]},false)")
   assert.deepEqual(await run("[$('translationTitle').textContent,$('reviewTranslation').hidden,$('translationResume').hidden,$('reportModal').hidden]"),['高精度翻译完成',true,true,true])
   const savedOutput={path:'C:/qa/final.docx',direction:'zh-en',translated:3,auto_exported:true,auto_reviewed:true,
@@ -556,6 +610,8 @@ server.listen(0,'127.0.0.1',async()=>{
    if(apiPath==='/api/history/resume-fixture/resume'){historyResumeReads++;return resumeOptions}
    if(apiPath==='/api/jobs'&&method==='POST'){
     resumedRequest=body;taskStarts.push(body)
+    if(body.paths?.[0]==='C:/qa/language.docx'&&!body.confirm_source_language)
+     return {language_prompt:{source:'简体中文',target:'英语',files:[{file:'language.docx',language:'英语'}]}}
     const report={report_id:'restored-fixture',files:[],findings:[],stats:{model_status:'not_requested',segments:1},errors:[]}
     return {id:'restored-fixture',kind:body.kind,status:'complete',result:body.kind==='translate_review'?{outputs:[],errors:[],report,stats:report.stats}:body.kind==='translate'?{outputs:[],errors:[]}:report}
    }
@@ -590,6 +646,22 @@ server.listen(0,'127.0.0.1',async()=>{
    assert.equal(historyResumeReads,readsBefore)
   }
   await run("AppDialogs.ask=window.__originalNavigationAsk;delete window.__originalNavigationAsk")
+  const beforeLanguage=taskStarts.length
+  await run("busy(false);state.files=['C:/qa/language.docx'];setMode('translate');$('runBtn').click()")
+  for(let n=0;n<40&&!await run('AppDialogs.isOpen');n++)await wait(25)
+  assert.match(await run("$('confirmationMessage').textContent"),/language\.docx · 英语/)
+  await run("$('confirmationCancel').click()")
+  for(let n=0;n<40&&await run('state.busy');n++)await wait(25)
+  assert.equal(taskStarts.length,beforeLanguage+1)
+  assert(await run("!$('workspace').hidden && state.files.length===1 && !state.busy"))
+  await run("$('runBtn').click()")
+  for(let n=0;n<40&&!await run('AppDialogs.isOpen');n++)await wait(25)
+  await run("$('confirmationAccept').click()")
+  for(let n=0;n<40&&await run('state.busy');n++)await wait(25)
+  assert.equal(taskStarts.length,beforeLanguage+3)
+  assert.equal(taskStarts.at(-1).confirm_source_language,true)
+  assert.equal(taskStarts.at(-1).direction,taskStarts.at(-2).direction)
+  result.checks.push('source mismatch: cancellation keeps documents, confirmation preserves direction and starts exactly once')
   result.checks.push('return from cancelled results to home: same file starts fresh for check/translate/combined, even after explicit history resume; no recovery marker or history request')
   const beforeOfflineCombined=taskStarts.length
   await run("busy(false);state.files=['C:/qa/offline-combined.docx'];state.references=[];setMode('translate');$('documentEngineOffline').click();$('runCombined').click()")
@@ -604,7 +676,8 @@ server.listen(0,'127.0.0.1',async()=>{
   await run("busy(false);state.files=['C:/qa/notes-option.pptx'];state.references=[];state.pairs={};setMode('translate');renderFiles()")
   assert.equal(await run("$('speakerNotesOption').hidden"),false)
   assert.equal(await run("$('includePptNotes').checked"),false)
-  await run("$('includePptNotes').checked=true;$('runBtn').click()")
+  await run("document.querySelector('[data-ppt-settings]').click();$('includePptNotes').checked=true;$('applyPptSettings').click()")
+  await wait(100);await run("$('runBtn').click()")
   for(let n=0;n<40&&taskStarts.at(-1).paths[0]!=='C:/qa/notes-option.pptx';n++)await wait(25)
   assert.equal(taskStarts.at(-1).include_ppt_notes,true)
   await run("busy(false);state.files=['C:/qa/plain.docx'];renderFiles()")

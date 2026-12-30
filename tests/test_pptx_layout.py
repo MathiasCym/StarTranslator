@@ -52,6 +52,18 @@ class LayoutTests(unittest.TestCase):
             for r in p.runs: r.font.name='Arial'; r.font.size=Pt(size)
         source=self.folder/'source.pptx'; deck.save(source)
         return source,deck,shape
+    def test_untranslated_japanese_subtitle_keeps_its_size_in_a_tight_frame(self):
+        source,deck,shape=self.deck('More\vInteractive\nインタラクティブ性\vの向上\nSoftware\vExperience',
+                                    width=160/72,height=160/72,size=18)
+        paragraphs=shape.text_frame.paragraphs
+        for p,size in zip(paragraphs,(24,18,16)):
+            for r in p.runs:r.font.size=Pt(size)
+        source_layout=capture_layout(deck,['slide1/shape0/p0'])
+        paragraphs[0].text='より\vインタラクティブ'
+        paragraphs[2].text='ソフトウェア\v体験'
+        fit_document(deck,['slide1/shape0/p0','slide1/shape0/p2'],source_layout)
+        self.assertEqual([r.font.size.pt for r in paragraphs[1].runs],[18,18])
+
     def test_percentage_paragraph_spacing_remains_schema_valid_after_fit(self):
         from backend.replacer.pptx_layout import _write_typography
         from backend.replacer.pptx_package import save_office

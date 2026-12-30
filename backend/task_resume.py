@@ -38,6 +38,10 @@ def context(data,glossary,references,client):
         'references':digest(identity['references']),'pairing':digest(identity['pairing']),
         'direction':data.get('direction','zh-en'),'mode':data.get('translation_mode','faithful')}
     if any(str(p).lower().endswith('.pptx') for p in data['paths']):value['include_ppt_notes']=data.get('include_ppt_notes',False)
+    if 'include_images' in data:value['include_images']=data['include_images']
+    if data.get('document_fonts'):value['document_fonts']=digest(data['document_fonts'])
+    if data.get('direct_pdf'):value['direct_pdf']=digest(sorted(data['direct_pdf']))
+    if data.get('pdf_modes'):value['pdf_modes']=digest(data['pdf_modes'])
     from .document_languages import extended,reference_identity
     if extended(value['direction']):value['multilingual']=reference_identity()
     return value
@@ -45,9 +49,12 @@ def context(data,glossary,references,client):
 
 def guard(previous,current):
     labels={'files':'原稿内容或位置','model':'模型连接','glossary':'术语库','references':'参考资料',
-        'pairing':'原文对照配对','direction':'翻译方向','mode':'翻译模式','multilingual':'官方多语言词库'}
+        'pairing':'原文对照配对','direction':'翻译方向','mode':'翻译模式','multilingual':'官方多语言词库','document_fonts':'译文字体'}
+    labels['direct_pdf']='PDF 输出格式'
+    labels['pdf_modes']='PDF 翻译方式'
     changed=[label for key,label in labels.items() if previous.get(key)!=current.get(key)]
     if previous.get('include_ppt_notes',True)!=current.get('include_ppt_notes',True):changed.append('演讲者备注处理范围')
+    if previous.get('include_images')!=current.get('include_images'):changed.append('图片处理范围')
     if changed:
         model=previous.get('model',{}).get('model','')
         raise ValueError('无法按原断点继续：'+ '、'.join(changed)+'已变化。'+
@@ -72,8 +79,10 @@ def guard_legacy(data,glossary,references,client):
     direction=data.get('direction','zh-en');stage='translation-zh' if direction=='en-zh' else 'translation'
     inputs=[]
     for path in data['paths']:
+        from .document_translation_policy import document_mode
+        mode = data.get('pdf_modes', {}).get(path, data.get('translation_mode','faithful'))
         item={'source':os.path.abspath(path) if direction=='en-zh' else os.path.normcase(os.path.abspath(path)),
-            'fingerprint':fingerprint(path),'mode':data.get('translation_mode','faithful') if direction!='en-zh' or Path(path).suffix.lower()=='.pptx' else 'faithful'}
+            'fingerprint':fingerprint(path),'mode':document_mode(path, mode)}
         if direction=='en-zh':item['direction']=direction
         inputs.append(item)
     def matches(candidate):

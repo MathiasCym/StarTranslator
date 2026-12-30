@@ -7,7 +7,7 @@ body { font-size:var(--font-body); }
 input:is([type=checkbox],[type=radio]) { width:17px; height:17px; min-width:17px; min-height:17px; max-width:17px; }
 .hint, .sub, .topbar .sub, .app-version, .status, .eyebrow, #workspaceHint,
 .filelist .fpath, .filelist select, .reference-panel summary span,
-.output-row label, .output-row input, .task-heading .eyebrow,
+.task-heading .eyebrow,
 .ctx, .reason, .concept, .pos, .tag, .replacement-state,
 .result-toolbar .check, .result-toolbar select, .result-scroll .stat .l,
 .result-destination select, .result-destination .fpath, .result-export-log,
@@ -35,10 +35,6 @@ body > main { padding:16px 20px 20px; }
 .task-option-row { gap:4px; }
 .document-direction { display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:var(--font-detail); }
 .document-direction select { width:auto; min-width:160px; }
-.output-row { grid-template-columns:minmax(0,1fr) auto; gap:8px; }
-.output-row label { grid-column:1/-1; }
-.output-row input { grid-column:1; }
-.output-row .btn { grid-column:2; }
 .task-start { margin-top:auto; gap:10px; }
 .task-start .btn, #runBtn { font-size:16px; min-height:42px; padding:8px; }
 .translation-options { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
@@ -113,8 +109,6 @@ body > main { padding:16px 20px 20px; }
 .profile-copy .hint, #profileEncryption { font-size:14px; }
 .translation-help-button { width:32px; height:32px; font-size:16px; }
 .translation-help.help-dialog { width:min(600px,calc(100vw - 32px)); padding:18px; font-size:16px; }
-.help-heading h3 { font-size:20px; }
-.help-heading img { width:40px; height:40px; }
 .history-entry { padding:14px; }
 .history-rows { gap:10px; }
 #updateNoticeHighlights { padding-left:26px; display:grid; gap:12px; overflow-wrap:anywhere; }

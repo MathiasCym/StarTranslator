@@ -4,6 +4,8 @@
   const page = [...document.querySelectorAll('body > header, body > main, body > .navigation-rail')]
   const settings = {
     aboutModal: { initial: 'closeAbout', close: 'closeAbout', opener: 'openAbout' },
+    pptModal: { initial: 'closePptSettings', close: 'closePptSettings' },
+    pdfModal: { initial: 'closePdfSettings', close: 'closePdfSettings' },
     reportModal: { initial: 'reportStatus', close: 'backBtn', opener: 'viewReport' },
     confirmationModal: { initial: 'confirmationCancel', close: 'confirmationCancel' },
     combinedOutputModal: { initial: 'combinedOutputStart', close: 'combinedOutputCancel' }

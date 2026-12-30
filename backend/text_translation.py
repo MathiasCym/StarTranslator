@@ -80,13 +80,17 @@ def confirmed_translation(source, glossary, reference, src, dst, direction):
                 target=entry.en if direction=='zh-en' else entry.zh
                 matches.append((target,entry.priority==1 and not entry.note))
     else:
+        # Chinese regional usage can depend on context even for a single word.
+        if {src,dst} == {'zh-CN','zh-Hant-TW'}:
+            return None
         for row in reference.get('entries',[]):
             terms=row.get('terms',{});source_info=row.get('maintenance',{}).get(src,{})
             forms=[terms.get(src),*source_info.get('variants',[])]
             if not any(normalized(form.strip())==key for form in forms if form):continue
             target=terms.get(dst);target_info=row.get('maintenance',{}).get(dst,{})
-            confirmed=not target_info or target_info.get('priority')==1
-            matches.append((target,bool(target and confirmed and not target_info.get('note') and not row.get('guidance'))))
+            confirmed=all(not info or (info.get('priority')==1 and not info.get('note'))
+                          for info in (source_info,target_info))
+            matches.append((target,bool(target and confirmed and not row.get('guidance'))))
     targets={target.strip() for target,confirmed in matches if target}
     if len(targets)!=1 or not all(confirmed for _,confirmed in matches):return None
     target=targets.pop()
@@ -151,7 +155,7 @@ def validate(source, target, direction, *, document=False, preserve_paragraph=Fa
                 raise ValueError('译文未保留原文中的型号或缩写 ' + code + '。')
 
 
-def translate_piece(client, source, glossary, direction, cancel, context='', activity=None, groups=None, return_result=False, mode='faithful',fixed_order=False,person_terms=None,humanize=False,code_tokens=None,on_candidate=None,preserve_lines=False):
+def translate_piece(client, source, glossary, direction, cancel, context='', activity=None, groups=None, return_result=False, mode='faithful',fixed_order=False,person_terms=None,humanize=False,code_tokens=None,on_candidate=None,preserve_lines=False,layout_hint=''):
     from .document_translation_policy import natural_writing
     from .translation_policy import PARAGRAPH_INSTRUCTION, ParagraphBoundaryError
     document=groups is not None
@@ -188,6 +192,7 @@ def translate_piece(client, source, glossary, direction, cancel, context='', act
         if fixed_order:system+='这些片段是同一段中被标签分开的连续正文，必须作为整句翻译，不能分别补足上下文。为保留标记，runs必须按给定ID顺序，每个ID至少一次；语法虚词可对应空字符串。不得移动标签，否定、条件和修饰词只能翻译一次。'
     if mode == 'compressed':
         system += '用户选择文案压缩：仅精简不承载事实的重复表达及宣传套话，保留全部事实、条件及限定。'
+        system += layout_hint
     if document:
         system+=PARAGRAPH_INSTRUCTION+natural_writing(source)
     elif humanize:
@@ -436,6 +441,12 @@ def run(job, client, packs=None):
                 publish();tracker.finish(identity,0)
         for _ in ordered_groups(batches,translate,3,job['cancel']):pass
         check_cancel(job['cancel'])
+        from .name_consistency import brand_spellings, canonical_text
+        brands = brand_spellings(block['source'] for block in blocks if not block.get('protected'))
+        with workflow.LOCK:
+            for block in blocks:
+                if block['status'] == 'complete' and not block.get('protected') and 'translation' in block:
+                    block['translation'] = canonical_text(block['translation'], job['target_language'], brands)
         publish()
         update(status='failed' if failures else 'complete',error='；'.join(dict.fromkeys(failures)),
                message='文本翻译完成' if job['result']['complete'] else '部分文本尚未完成，可重试未完成段落')

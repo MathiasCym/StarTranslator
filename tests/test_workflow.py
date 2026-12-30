@@ -67,6 +67,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(job['status'],'complete',job)
         return job['result']
 
+    def test_source_language_prompt_precedes_model_and_history(self):
+        from backend import document_languages
+        chinese = self.document('input.docx', '本设备支持多路视频输入和画面切换。请先连接控制器再打开显示屏。')
+        english = self.document('other.docx', 'Open the settings menu and choose an input source.')
+        mixed = self.document('mixed.docx', 'VX400 Pro\nHDMI 2.0\nwww.example.org\n设备')
+        options = {'kind':'translate_review', 'paths':[chinese,english,mixed], 'direction':'en-zh'}
+        with patch('backend.workflow.LLMClient') as client, patch('backend.workflow.history.begin') as history:
+            prompt = workflow.start(options, check_language=True)['language_prompt']
+            self.assertEqual(prompt['source'], '英语')
+            self.assertEqual([item['file'] for item in prompt['files']], ['input.docx'])
+            client.assert_not_called()
+            history.assert_not_called()
+        self.assertEqual(document_languages.source_mismatches({**options, 'paths':[chinese], 'direction':'zh-en'}), [])
+        with patch('backend.workflow.LLMClient', side_effect=ValueError('model reached')):
+            with self.assertRaisesRegex(ValueError, 'model reached'):
+                workflow.start({**options, 'confirm_source_language':True}, check_language=True)
+
     def test_aliases_candidates_and_word_boundaries_do_not_trigger_rules(self):
         segment=Segment('one','x','dot pitch; pixel distance; dot spacingx; dot spacing.','a')
         hits=check_rules([segment],self.g)

@@ -117,12 +117,40 @@ def recover_paragraph(client, source, src, dst, cancel, *, context='', quality=N
     raise ValueError(previous)
 
 
-def mapped(client,source,groups,reference,src,dst,cancel,context,mode,fixed_order=False,style_warnings=None,activity=None,quality=None,initial_target=None,on_verified=None,*,japanese_register=None):
+def repair_slide_lines(client, source, target, src, dst, cancel, warnings):
+    from .japanese_style import line_issue
+    issue = line_issue(source, target, src, dst)
+    if not issue:
+        return target
+    check_cancel(cancel)
+    try:
+        answer = client.chat_json(json.dumps({'原稿':source,'当前译文':target,'发现':issue}, ensure_ascii=False),
+            system=f'对照原稿逐行检查{languages.LANGUAGES[dst]}译文。补齐漏译的内容，保留已正确翻译的部分。'
+                   '整体理解跨行词组，按原文行数自然分行，用 \\n 表示换行。保留专名、型号及原稿已有的目标语。'
+                   '若整行确实应保留原文，给出简短的具体理由。只返回 {"translation":"完整译文","reason":"保留原文的理由或空字符串"}。',
+            max_tokens=1200)
+        candidate = answer['translation'].strip()
+        content_validate(source, candidate, src, dst)
+        check_cancel(cancel)
+        if not line_issue(source, candidate, src, dst):
+            return candidate
+        if candidate == target and answer.get('reason') and len(target.splitlines()) == len(source.splitlines()):
+            return target
+    except (LLMUnavailable, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    if warnings is not None:
+        warnings.append('多行文字未能确认逐行对应，请检查此处是否有漏译。')
+    return target
+
+
+def mapped(client,source,groups,reference,src,dst,cancel,context,mode,fixed_order=False,style_warnings=None,activity=None,quality=None,initial_target=None,on_verified=None,*,japanese_register=None,word_plan=None):
     from .multilingual_quality import script_positions
     target=initial_target if initial_target is not None else text.translate_piece(client,source,reference,src,dst,cancel,context=context,
         humanize=text.natural_expression(source),mode=mode,activity=activity,quality=quality,source_scripts=script_positions(groups),
-        terminology=False,japanese_register=japanese_register)
+        terminology=False,japanese_register=japanese_register,word_plan=word_plan)
     content_validate(source,target,src,dst,allow_identical=bool(quality and quality.review_identical_formula(source,target)))
+    if '\v' in source:
+        target=repair_slide_lines(client,source,target,src,dst,cancel,style_warnings)
     if on_verified:on_verified(target)
     if target==source:
         # The independent language/content review has accepted an unchanged
@@ -130,6 +158,15 @@ def mapped(client,source,groups,reference,src,dst,cancel,context,mode,fixed_orde
         return [{'id':group['id'],'text':group['text']} for group in groups]
     if len(groups)==1:return [{'id':groups[0]['id'],'text':target}]
     verify=inline_runs if fixed_order else response_runs
+    if {src,dst}=={'zh-CN','zh-Hant-TW'}:
+        from .offline_translation import aligned_chinese_runs
+        try:
+            local=aligned_chinese_runs(groups,target,src,dst)
+            if local:
+                return verify({'runs':local},target,groups)
+        except ValueError:
+            # Unavailable conversion or an incompatible style split uses the normal mapper.
+            pass
     payload={'源语言':languages.LANGUAGES[src],'目标语言':languages.LANGUAGES[dst],
         '原文样式片段':[{'id':g['id'],'text':g['text'],'original_style':g.get('key',())} for g in groups],
         '样式绑定':'译文每个ID由程序原样继承同一原文ID的格式；original_style为原文明确设置，未设置部分继承原段落。不得推测同ID改变颜色或加粗。',
@@ -207,7 +244,7 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
     from .replacer.pptx_layout import capture_layout,fit_document
     from .replacer.pptx_style_manifest import capture_styles,verify_styles
     from .pptx_visual_review import review_pptx
-    from .parameter_notation import is_pptx_field
+    from .parameter_notation import is_pptx_field, is_model_list
     src,dst=languages.pair(direction);direction=languages.direction(src,dst)
     if direction in languages.LEGACY:raise ValueError('中英处理应使用既有专用流程。')
     cancel=cancel or threading.Event();client=client or LLMClient()
@@ -233,11 +270,15 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
     inline={g[0]:[by_segment[loc] for loc in g if loc in by_segment]
             for g in getattr(document,'_star_inline_groups',[]) if g[0] in by_segment}
     consumed={s.locator for group in inline.values() for s in group[1:]}
-    is_ppt=Path(path).suffix.lower()=='.pptx';mode=translation_mode if is_ppt else 'faithful'
+    from .document_translation_policy import document_mode
+    from .pdf_direct import compression_hints
+    is_ppt=Path(path).suffix.lower()=='.pptx'
+    mode = document_mode(path, translation_mode)
+    pdf_hints = compression_hints(path, mode)
     todo=[(s,inline.get(s.locator,[s])) for s in segments if s.editable and s.locator not in consumed
           and any(any(c.isalpha() for c in text.prose(m.text)) for m in inline.get(s.locator,[s]))]
-    if is_ppt:
-        todo=[(s,members) for s,members in todo if not is_pptx_field(''.join(m.text for m in members))]
+    fixed_field = is_pptx_field if is_ppt else is_model_list
+    todo=[(s,members) for s,members in todo if not fixed_field(''.join(m.text for m in members))]
     if not todo and not (Path(path).suffix.lower()=='.pdf' and getattr(document.document,'_star_pdf_images',[])):
         raise ValueError('未发现可翻译的可编辑文字或 PDF 图片。')
     total=sum(len(group) for _,group in todo);processed=0
@@ -258,21 +299,32 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
         fixed=len(members)>1
         groups=([{'id':i,'text':m.text,'key':('inline',i)} for i,m in enumerate(members)] if fixed else style_groups(by_locator[segment.locator]))
         prepared.append((segment,members,groups))
-    def compute(item,repair_error=None):
+    def context_for(segment,members):
+        locations={member.locator for member in members}
+        context='\n'.join(s.text for s in page_context.neighbors(segment) if s.locator not in locations)[:5000]
+        context+='\n参考资料：'+'\n'.join(s.text for values in getattr(references,'by_path',{}).values() for s in values)[:2000]
+        return context+pdf_hints.get(segment.locator, '')+'\n'+('本次允许简洁表达，但事实、限定、否定、数值和专名必须完整。' if mode in ('compact','compressed') else '忠实完整翻译，不删减或概括事实。')
+    word_plans={}
+    is_word=Path(path).suffix.lower()=='.docx'
+    def compute(item,repair_error=None,*,batch_target=None):
         from .multilingual_quality import LanguageReview
         from .parameter_notation import is_field
         from .text_integrity import command_literal
         segment,members,groups=item
         quality=LanguageReview(src,dst)
         source=''.join(m.text for m in members);fixed=len(members)>1
+        word_plan={} if is_word and not fixed else None
         activity=lambda message:tracker.update(segment.id,message)
         from .translation_activity import RequestActivity
         request_client=RequestActivity(client,activity)
-        check_cancel(cancel);activity('等待模型翻译')
+        check_cancel(cancel)
         mapped_groups=slice_groups(groups,0,len(source),visual_keys=True)
         if is_field(source) or command_literal(source):
             return item,[{'id':g['id'],'text':g['text']} for g in mapped_groups],[],None
+        activity('等待模型翻译')
         key=translation_key(segment,source,mapped_groups);style_warnings=[]
+        if word_plan is not None:
+            key=['word-layout-v1',key]
         try:
             cached=checkpoint.get(key) if checkpoint else None;runs=None;verified_target=None
             if cached:
@@ -282,17 +334,20 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
                     # Older checkpoints contain only the whole paragraph. A
                     # newly rejected style must not invalidate verified text.
                     verified_target=cached['translation']
+                    if '\v' in source:
+                        from .japanese_style import line_issue
+                        if line_issue(source,verified_target,src,dst):
+                            raise ValueError('需重新核对多行译文。')
                     runs=(inline_runs if fixed else response_runs)(cached,cached['translation'],mapped_groups)
+                    if word_plan is not None:
+                        word_plan.update(cached.get('word_plan',{}))
                 except (ValueError,KeyError,TypeError):runs=None
                 else:
                     for _ in members:checkpoint.used()
                     activity('正在复用已验证断点')
             if runs is None:
                 runs=[];offset=0;reused_content=False
-                current_locators={member.locator for member in members}
-                context='\n'.join(s.text for s in page_context.neighbors(segment) if s.locator not in current_locators)[:5000]
-                context+='\n参考资料：'+'\n'.join(s.text for values in getattr(references,'by_path',{}).values() for s in values)[:2000]
-                context+='\n'+('本次允许简洁表达，但事实、限定、否定、数值和专名必须完整。' if mode=='compact' else '忠实完整翻译，不删减或概括事实。')
+                context=context_for(segment,members)
                 if repair_error:context+='\n本段上次未通过的具体问题：'+repair_error+'。只修复本段，保留全部事实、数值、单位、格式边界；不要重复周围内容。'
                 # Respect PDF logical paragraphs while leaving Word/PPT's
                 # authored breaks and inline relationships entirely untouched.
@@ -302,6 +357,8 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
                         runs.extend({'id':g['id'],'text':g['text']} for g in sliced)
                     else:
                         piece_key=['verified-content',translation_key(segment,piece,sliced)]
+                        if word_plan is not None:
+                            piece_key=['word-layout-v1',piece_key]
                         content=checkpoint.get(piece_key) if checkpoint else None;initial=None
                         if not isinstance(content,dict) and piece==source and verified_target is not None:
                             content={'translation':verified_target}
@@ -312,25 +369,37 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
                             except ValueError:pass
                             else:
                                 initial=value
+                                if word_plan is not None:
+                                    word_plan.update(content.get('word_plan',{}))
                                 if not reused_content:
                                     for _ in members:checkpoint.used()
                                     reused_content=True
                                 activity('已复用验证译文，正在恢复局部样式')
+                        if initial is None and piece==source and isinstance(batch_target,str):
+                            value=text.separate_link_punctuation(piece,batch_target)
+                            try:
+                                content_validate(piece,value,src,dst,allow_identical=quality.review_identical_formula(piece,value))
+                            except ValueError:
+                                pass
+                            else:
+                                initial=value.strip()
                         def verified(value):
                             if checkpoint:
-                                checkpoint.put(piece_key,{'translation':value})
+                                checkpoint.put(piece_key,{'translation':value,'word_plan':word_plan or {}})
                         if initial is None and repair_error is not None:
                             activity('正在定点补译未通过的 Word 片段')
                             initial=recover_paragraph(request_client,piece,src,dst,cancel,context=context,
                                 quality=quality,previous=repair_error,japanese_register=japanese_register)
                         runs.extend(mapped(request_client,piece,sliced,reference,src,dst,cancel,context,mode,fixed,
                         style_warnings,activity,quality,
-                            initial_target=initial,on_verified=verified,japanese_register=japanese_register))
+                            initial_target=initial,on_verified=verified,japanese_register=japanese_register,word_plan=word_plan))
                 target=''.join(r['text'] for r in runs)
                 content_validate(source,target,src,dst,allow_identical=quality.review_identical_formula(source,target))
                 if not style_warnings:
                     (inline_runs if fixed else response_runs)({'runs':runs},target,mapped_groups)
-                    if checkpoint:checkpoint.put(key,{'translation':target,'runs':runs})
+                    if checkpoint:checkpoint.put(key,{'translation':target,'runs':runs,'word_plan':word_plan or {}})
+            if word_plan:
+                word_plans[segment.locator]=word_plan
             return item,runs,style_warnings,None
         except Cancelled:raise
         except Exception as exc:return item,None,[],exc
@@ -339,8 +408,13 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
     def begin_recovery(item,error):
         recovery_attempted.add(item[0].locator)
         tracker.update(item[0].id,'正在定点补译未通过内容')
+    page_worker=None
+    if {src,dst}=={'zh-CN','zh-Hant-TW'}:
+        from .translation_batch import translate_chinese_page
+        def page_worker(page):
+            return translate_chinese_page(page,compute,client,cancel,src,dst,mode,context_for,checkpoint,tracker)
     for item,runs,style_warnings,error in repaired_pages(prepared,compute,workers,cancel,lambda item:item[0],
-            on_retry=begin_recovery,client=client):
+            on_retry=begin_recovery,client=client,page_worker=page_worker):
         check_cancel(cancel)
         segment,members,groups=item
         tracker.finish(segment.id,len(members))
@@ -350,7 +424,8 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
             try:
                 if len(members)>1:
                     for i,m in enumerate(members):by_locator[m.locator].text=''.join(r['text'] for r in runs if r['id']==i)
-                else:write_styled(by_locator[segment.locator],groups,runs)
+                else:
+                    write_styled(by_locator[segment.locator],groups,runs)
             except Exception as exc:
                 # A local writer failure must not discard other pages, or leave
                 # a partly mutated paragraph masquerading as the source.
@@ -422,12 +497,19 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
         issues.extend({'locator':locator,'reason':warning} for warning in warnings)
     if store.fingerprint(path)!=before:raise ValueError('原稿在处理期间被修改，已保留原稿。')
     image_review=None
-    if Path(path).suffix.lower()=='.pdf':
-        from .multilingual_pdf_images import review_images
-        image_review=review_images(document,path,client,glossary,segments,src,dst,cancel,notify)
+    if Path(path).suffix.lower()=='.pdf' and not getattr(document, '_star_direct_pdf', False):
+        from .pdf_direct import legacy_image_review
+        if legacy_image_review():
+            from .multilingual_pdf_images import review_images
+            image_review=review_images(document,path,client,glossary,segments,src,dst,cancel,notify)
     if dst in ('en-US','ko') and hasattr(document,'_star_word_text_parts'):
         from .extract.word_numbering import english_numbering
         english_numbering(document)
+    from .document_translation_core import finalize_document_text
+    if is_word:
+        notify('layout','正在复查段落中的独立操作项和分行位置')
+    issues.extend(finalize_document_text(path,document,by_locator,segments,changed,
+        dst,client,checkpoint,cancel,alignment=alignment,word_plans=word_plans,mode=mode))
     from .multilingual_typography import apply as apply_typography
     apply_typography(document,paragraphs,set(changed),dst)
     adjustments,layout=fit_document(document,changed,original) if is_ppt else ([],[])
@@ -435,6 +517,7 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
     with tempfile.TemporaryDirectory(prefix='star-multilingual-') as folder:
         staged=Path(folder)/('translated'+output_extension(path))
         notify('layout','正在写入译文，保留图片、超链接与局部格式');save_office(path,document,staged,changed)
+        layout += getattr(document, '_star_pdf_layout_warnings', [])
         if is_ppt:
             if not defer_visual:
                 warnings,changes=review_pptx(path,staged,document,changed,original,client,cancel,workers=workers,
@@ -459,7 +542,7 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
                 if os.path.exists(temporary):os.unlink(temporary)
     warnings=[{'text':s.text[:100],'reason':s.not_editable_reason,'slide':s.slide} for s in segments if not s.editable
         and not (s.source=='image' and image_review and image_review['status']=='complete')]
-    if Path(path).suffix.lower()=='.pdf':warnings.append({'text':'','reason':'PDF 输出为重新排版的 Word。图片文字单独识别、翻译并核验；无法安全处理的图片保留原图并逐项提示。'})
+    if Path(path).suffix.lower()=='.pdf' and destination.suffix != '.pdf':warnings.append({'text':'','reason':'PDF 输出为重新排版的 Word。图片文字单独识别、翻译并核验；无法安全处理的图片保留原图并逐项提示。'})
     if checkpoint and checkpoint.warning:warnings.append({'text':'','reason':checkpoint.warning})
     from .comparison import safe_create
     return {'path':str(destination),'source':os.path.abspath(path),'source_fingerprint':before,'direction':direction,
@@ -489,6 +572,7 @@ def check_segments(segments,glossary,use_llm=True,*,client=None,cancel=None,prog
     editable=[s for s in segments if s.editable and not command_literal(s.text)
         and not is_fixed_pptx_parameter(s) and any(c.isalpha() for c in text.prose(s.text))]
     from .review_format import attach,hints,normalize_suggestion
+    from .name_consistency import canonical_text
     attach(editable)
     if aligned_sources is None and hasattr(references,'aligned_sources'):
         aligned_sources=references.aligned_sources(editable)
@@ -540,7 +624,11 @@ def check_segments(segments,glossary,use_llm=True,*,client=None,cancel=None,prog
                                 raise ValueError('校对建议不能唯一定位本段文字。')
                             if item['original']==item['replacement']:continue
                             original,replacement=normalize_suggestion(segment,item['original'],item['replacement'])
+                            replacement=canonical_text(replacement,dst)
                             if original==replacement:continue
+                            if not source:
+                                from .terminology_review import adds_foreign_words
+                                if adds_foreign_words(original,replacement,dst):continue
                             item={**item,'original':original,'replacement':replacement}
                             revised=segment.text.replace(item['original'],item['replacement'],1)
                             protected=preserve_address_boundaries(segment.text,revised)
@@ -600,6 +688,8 @@ def check_segments(segments,glossary,use_llm=True,*,client=None,cancel=None,prog
 
 def auto_review(result,glossary,references,cancel,progress,on_finding,on_export,client,workers,format_progress):
     path=result['path'];before=store.fingerprint(path);segments=extract(path)
+    from .document_translation_core import reconcile_preserved_fields
+    reconcile_preserved_fields(result, segments)
     pending_segments={}
     for item in result['review_items']:
         if item.get('image'):continue

@@ -34,7 +34,7 @@ def ordered_groups(groups,work,workers,cancel):
         for future in pending:future.cancel()
         pool.shutdown(wait=True,cancel_futures=True)
 
-def ordered_pages(items,work,workers,cancel,segment):
+def ordered_pages(items,work,workers,cancel,segment,*,page_worker=None):
     from .translation import check_cancel
     pages={}
     for index,item in enumerate(items):
@@ -42,6 +42,8 @@ def ordered_pages(items,work,workers,cancel,segment):
         key=(current.file_path,current.slide if current.slide is not None else ('block',index//12))
         pages.setdefault(key,[]).append(item)
     def page_work(page):
+        if page_worker is not None:
+            return page_worker(page)
         values=[]
         for item in page:check_cancel(cancel);values.append(work(item))
         return values

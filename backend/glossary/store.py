@@ -58,7 +58,7 @@ def _entries_to_rows(entries, columns):
     return rows
 
 
-def validate(entries):
+def validate(entries, *, allow_missing_translation=False):
     if not isinstance(entries, list) or len(entries) > 20000:
         raise ValueError('术语库应为列表，最多 20000 条。')
     result = []
@@ -71,8 +71,9 @@ def validate(entries):
             if not isinstance(value, str) or len(value) > 12000:
                 raise ValueError(f'第 {i} 条的 {key} 内容不正确')
             item[key] = value.strip()
-        if not item['zh'] or not item['en']:
-            raise ValueError(f'第 {i} 条需填写中文和英文')
+        if not item['zh'] or (not item['en'] and not allow_missing_translation):
+            required = '中文术语' if allow_missing_translation else '中文和英文'
+            raise ValueError(f'第 {i} 条需填写{required}')
         if item.get('priority', 2) not in (1, 2, 3):
             raise ValueError(f'第 {i} 条确认状态不正确')
         for key in ('variants', 'machine_variants', 'wrong_variants'):

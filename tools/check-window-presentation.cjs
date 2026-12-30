@@ -103,7 +103,25 @@ server.listen(0,'127.0.0.1',async()=>{
   const toolbar=await run("[...document.querySelector('.about-toolbar .actions').children].map(b=>Math.round(b.getBoundingClientRect().top))")
   assert.equal(new Set(toolbar).size,1,'About actions should share one row on desktop')
   await run("$('contactAuthor').click()");assert.equal(await run("$('authorContactDetails').hidden"),false)
-  await run("$('closeAbout').click()")
+  const closePoint=await run(`(()=>{
+   const button=$('closeAbout'),r=button.getBoundingClientRect()
+   const x=Math.round(r.left+r.width/2),y=Math.round(r.top+r.height/2)
+   const misses=[]
+   for(const dx of [-24,0,24])for(const dy of [-24,0,24]){
+    if(!button.contains(document.elementFromPoint(x+dx,y+dy)))misses.push([dx,dy])
+   }
+   return {x:x+24,y,misses,drag:getComputedStyle(document.querySelector('.topbar')).webkitAppRegion}
+  })()`)
+  assert.deepEqual(closePoint.misses,[],'About close hit area')
+  assert.equal(closePoint.drag,'no-drag')
+  for(const type of ['mouseMoved','mousePressed','mouseReleased']){
+   await win.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{
+    type,x:closePoint.x,y:closePoint.y,button:type==='mouseMoved'?'none':'left',clickCount:1
+   })
+  }
+  await wait(120)
+  assert.equal(await run("$('aboutModal').hidden"),true,'Clicking the edge closes About')
+  assert.equal(await run("getComputedStyle(document.querySelector('.topbar')).webkitAppRegion"),'drag')
   await run('showLan()')
   result.lan=await run("(()=>{const d=$('lanDialog'),r=d.getBoundingClientRect(),b=$('closeLan'),c=b.getBoundingClientRect();return {width:r.width,height:r.height,horizontal:d.scrollWidth-d.clientWidth,centerOffset:Math.abs(r.left+r.width/2-innerWidth/2),closeVisible:c.top>=0&&c.bottom<=innerHeight&&b.contains(document.elementFromPoint(c.left+c.width/2,c.top+c.height/2))}})()")
   result.lan.screenWidth=result.lan.width*zoom*dpi

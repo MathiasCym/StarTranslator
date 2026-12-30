@@ -23,7 +23,10 @@ def parse_xml(raw):
 
 
 def output_extension(path):
-    return '.docx' if Path(path).suffix.lower() == '.pdf' else Path(path).suffix
+    if Path(path).suffix.lower() == '.pdf':
+        from .pdf_direct import selected
+        return '.pdf' if selected(path) else '.docx'
+    return Path(path).suffix
 
 
 def archive_check(archive):
@@ -357,7 +360,7 @@ def epub_document(path):
     return document
 
 
-def pdf_document(path):
+def pdf_document(path, *, font_scan=False):
     from pypdf import PdfReader
     from .pdf_reflow import (extract_page, compact, join_link_wraps, fit_contents,
         line_positions, printed_page_number, page_blocks, continues_paragraph, join_lines, plain_text_page, Block)
@@ -369,6 +372,10 @@ def pdf_document(path):
     if len(reader.pages) > 2000: raise ValueError('PDF 页数过多，请拆分处理。')
     document = TextDocument(path)
     document._star_pdf_headers=set()
+    from .document_fonts import selected_rules
+    font_roles = {} if font_scan or selected_rules(path) else None
+    if font_roles is not None:
+        document._star_font_roles = font_roles
     document._star_reference_warnings=[]
     section=document.document.sections[0]
     section.page_width=Pt(595.3);section.page_height=Pt(841.9)
@@ -408,9 +415,12 @@ def pdf_document(path):
     headers=Counter(compact(line) for text,_ in pages for line in text.splitlines()[:1] if 0<len(line.strip())<100)
     repeated={line for line,n in headers.items() if n>1}
     blocks_by_page = [page_blocks(text,repeated,positions) for text,positions in pages]
+    if font_roles is not None:
+        from .document_fonts import pdf_roles
+        heading_roles = pdf_roles(reader, blocks_by_page)
     for page,blocks in enumerate(blocks_by_page,1):
         if blocks:
-            blocks[0]=Block(blocks[0].text,blocks[0].kind,(page,))
+            blocks[0]=Block(blocks[0].text,blocks[0].kind,(page,),blocks[0].size)
     # Keep figures/annotations on their source page and do not merge through
     # them. A continued sentence in ordinary text can span two page anchors.
     for index in range(1,len(blocks_by_page)):
@@ -453,6 +463,13 @@ def pdf_document(path):
                 paragraph.paragraph_format.space_after = Pt(6)
                 paragraph.runs[0].font.name = 'Arial'
                 if block.kind=='header':document._star_pdf_headers.add(locator)
+                if font_roles is not None:
+                    if block.kind in ('header','footer','toc'):
+                        font_roles[locator] = block.kind
+                    elif block.kind == 'row':
+                        font_roles[locator] = 'table'
+                    elif block.kind == 'heading':
+                        font_roles[locator] = heading_roles[page-1, compact(block.text)]
                 paragraph.runs[0].font.size = Pt(9 if block.kind in {'header','footer','reference'} else 13 if block.kind=='heading' else 11)
                 if block.kind=='toc':contents.append(paragraph)
                 if block.kind=='heading':
@@ -477,11 +494,13 @@ def pdf_document(path):
     return document
 
 
-def open_text_document(path):
+def open_text_document(path, *, font_scan=False):
     kind = Path(path).suffix.lower()
     if kind == '.xlsx': document = xlsx_document(path)
     elif kind == '.epub': document = epub_document(path)
-    elif kind == '.pdf': document = pdf_document(path)
+    elif kind == '.pdf':
+        from .pdf_direct import selected, open_direct
+        document = open_direct(path) if not font_scan and selected(path) else pdf_document(path, font_scan=font_scan)
     else:
         text,encoding = read_text(path)
         if kind == '.json': document = json_document(path,text,encoding)

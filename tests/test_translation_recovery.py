@@ -20,6 +20,9 @@ class Model:
     def __init__(self, answers):
         self.answers, self.prompts = iter(answers), []
     def chat_json(self, prompt, **kwargs):
+        from backend.replacer.word_layout import LAYOUT_REVIEW
+        if kwargs.get('system') == LAYOUT_REVIEW:
+            return {'items': []}
         self.prompts.append(prompt)
         answer = next(self.answers)
         if isinstance(answer, Exception):
@@ -79,6 +82,9 @@ class RecoveryTests(unittest.TestCase):
             def __init__(self,resume=False):self.calls=0;self.resume=resume
             def chat_json(self,prompt,**kwargs):
                 if self.resume:raise AssertionError('Verified resume must not call the model')
+                from backend.replacer.word_layout import LAYOUT_REVIEW
+                if kwargs.get('system') == LAYOUT_REVIEW:
+                    return {'items': []}
                 self.calls+=1
                 if not getattr(local,'started',False):
                     local.started=True;barrier.wait()

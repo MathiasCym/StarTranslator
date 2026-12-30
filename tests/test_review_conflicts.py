@@ -143,6 +143,19 @@ class ConflictTests(unittest.TestCase):
                 self.assertTrue(findings[1].applied);self.assertFalse(findings[0].applied)
                 self.assertEqual(findings[0].review_status,'superseded');self.assertFalse(findings[0].editable)
 
+    def test_competing_term_rewrites_cannot_be_combined_by_character_diff(self):
+        from docx import Document
+        for order in ([0,1],[1,0]):
+            ident,path,findings=self.report()
+            for finding in findings:
+                finding.kind='term'
+                finding.found_text='ordinary use rate'
+            findings[0].suggested='regular use ratio'
+            findings[1].suggested='ordinary use rate value'
+            result=self.apply(ident,path,findings,order)
+            self.assertEqual(Document(result['output']).paragraphs[0].text,'This is an ordinary use rate value.')
+            self.assertEqual(findings[0].review_status,'superseded')
+
     def test_unselected_standard_is_not_silently_applied_or_marked_done(self):
         from docx import Document
         ident,path,findings=self.report();result=self.apply(ident,path,findings,[0])

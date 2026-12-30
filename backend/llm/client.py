@@ -229,6 +229,10 @@ class LLMClient:
 
     def can_recover_transport(self,epoch):return self._transport.may_recover(epoch)
 
+    def transport_exhausted(self):
+        gate = getattr(self, '_transport', None)
+        return gate is not None and gate.exhausted()
+
     def _post_retries(self,req):
         for attempt in range(self.retries + 1):
             cancel = getattr(self, 'cancel', None)
@@ -253,6 +257,9 @@ class LLMClient:
                 return result
             except urllib.error.HTTPError as e:
                 status = e.code
+                if status == 429:
+                    from .transport_recovery import retry_after_seconds
+                    retry_after = retry_after_seconds(e.headers.get('Retry-After') if e.headers else None)
                 failure_kind = 'response_timeout' if status == 504 else 'request_timeout' if status == 408 else 'http_error'
                 error_message = RESPONSE_TIMEOUT if status == 504 else (
                     '模型服务接收请求超时（HTTP 408），可稍后继续未完成部分。' if status == 408 else self._http_error(status))
@@ -284,6 +291,9 @@ class LLMClient:
                 failure_kind, phase, status, attempt+1, time.monotonic()-started, retry)
             if not retry:
                 break
+            if status == 429:
+                self._transport.throttle(error_message, retry_after, attempt)
+                continue
             delay = 1.5 * (attempt + 1)
             if cancel:
                 if cancel.wait(delay): raise LLMRequestFailed('任务已取消。')

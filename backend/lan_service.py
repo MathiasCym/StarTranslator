@@ -167,7 +167,8 @@ def save_upload(file, folder):
     if not name or len(name) > 180 or any(c in name for c in '<>:"|?*') or name.startswith('~$'):
         raise ValueError('请选择正式文档，不能使用临时锁定文件。')
     from .formats import SUPPORTED, archive_check
-    if Path(name).suffix.lower() not in SUPPORTED: raise ValueError('不支持此文档格式。')
+    from .image_translation import is_image
+    if Path(name).suffix.lower() not in SUPPORTED and not is_image(name): raise ValueError('不支持此文档格式。')
     path = folder / uuid.uuid4().hex / name
     path.parent.mkdir(parents=True,exist_ok=True)
     size = 0
@@ -254,6 +255,18 @@ def create_app(testing=False):
         from .text_languages import metadata
         return jsonify(metadata())
 
+    @app.post('/shared/text/image')
+    def image_text():
+        session_for_request()
+        from .image_translation import extract_text, is_image
+        file = request.files.get('image')
+        if not file or not is_image(file.filename):
+            raise ValueError('请选择图片。')
+        raw = file.stream.read(MAX_FILE+1)
+        if len(raw) > MAX_FILE:
+            raise ValueError('图片超过大小限制。')
+        return jsonify(text=extract_text(raw, request.form.get('language')))
+
     @app.post('/shared/text/jobs')
     def start_text():
         session = session_for_request()
@@ -333,10 +346,15 @@ def create_app(testing=False):
                 references = [save_upload(f,folder/'reference') for f in refs]
                 job = workflow.start({'kind':data['kind'], 'paths':paths, 'references':references,
                     'include_ppt_notes':data.get('include_ppt_notes',False),
+                    'include_images':data.get('include_images',False),
                     'translation_engine':data.get('translation_engine','configured'),
                     'output_dir':str(folder/'output'), 'use_llm':data.get('use_llm',True) is True,
                     'workers':data.get('workers',3),'translation_mode':data.get('translation_mode','faithful'),'direction':data.get('direction','zh-en'),
-                    'combined_output':data.get('combined_output','both')})
+                    'combined_output':data.get('combined_output','both'),
+                    'confirm_source_language':data.get('confirm_source_language') is True}, check_language=True)
+                if 'language_prompt' in job:
+                    shutil.rmtree(folder)
+                    return jsonify(job)
                 session['jobs'].append(job['id'])
                 session.setdefault('folders',{})[job['id']] = str(folder)
                 try: persist(session)
@@ -370,7 +388,10 @@ def create_app(testing=False):
             for path in [*data.get('paths',[]),*data.get('references',[]),*data.get('glossary_imports',[])]:
                 if not Path(path).resolve().is_relative_to(folder):raise ValueError('无法确认原任务材料的位置。')
             data['output_dir']=str(folder/'output')
-            restored=workflow.start(data)
+            data['confirm_source_language'] = (request.get_json(silent=True) or {}).get('confirm_source_language') is True
+            restored=workflow.start(data, check_language=True)
+            if 'language_prompt' in restored:
+                return jsonify(restored)
             session['jobs'].append(restored['id']);session['folders'][restored['id']]=str(folder);persist(session)
             return jsonify(public(workflow.JOBS[restored['id']]))
 

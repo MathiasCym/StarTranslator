@@ -126,6 +126,95 @@ class WordCoverageTests(unittest.TestCase):
     def test_merged_cells_are_processed_once(self):
         doc=Document();doc.add_table(1,2).cell(0,0).merge(doc.tables[0].cell(0,1)).text='保留文字'
         result,_=self.translate(doc);self.assertEqual(result['total'],1)
+    def test_font_scan_and_application_are_scoped_to_each_word_file(self):
+        from backend.document_fonts import scan, apply, using_fonts
+        from backend.extract.office import open_office
+        from backend.replacer.pptx_package import save_office
+        with tempfile.TemporaryDirectory() as temp:
+            src, dest = Path(temp)/'source.docx', Path(temp)/'out.docx'
+            doc = Document()
+            doc.add_heading('Title', 1)
+            doc.add_heading('Subtitle', 2)
+            p = doc.add_paragraph('Body ')
+            p.add_run('Important').bold = True
+            doc.save(src)
+            with patch('backend.document_fonts.installed_fonts',return_value=('Arial','Calibri')):
+                result = scan([str(src),str(Path(temp)/'other.pptx')], 'en-US')
+            self.assertEqual(len(result['files']), 1)
+            self.assertEqual([r['id'] for r in result['files'][0]['roles']],
+                             ['heading1','heading2','body','body_bold'])
+            doc, rows, _ = open_office(src)
+            changed = [loc for loc,*_ in rows]
+            settings = {str(src): {'heading1':{'family':'Arial'},'body_bold':{'family':'Calibri'},
+                                   'body':{'weight':'bold'}}}
+            with using_fonts(settings):
+                apply(src,doc,changed)
+                save_office(src,doc,dest,changed)
+            result = Document(dest)
+            self.assertEqual(result.paragraphs[0].runs[0].font.name,'Arial')
+            self.assertIsNone(result.paragraphs[1].runs[0].font.name)
+            self.assertTrue(result.paragraphs[2].runs[0].bold)
+            self.assertEqual(result.paragraphs[2].runs[1].font.name,'Calibri')
+            self.assertIsNone(Document(src).paragraphs[0].runs[0].font.name)
+
+    def test_zero_margin_body_wraps_at_adjacent_table_edge_without_manual_breaks(self):
+        from docx.shared import Pt
+        from backend.extract.office import open_office
+        from backend.replacer.pptx_package import save_office
+        for margin, right, expected in [(0, None, 50), (0, 20, 20), (36, None, None)]:
+            with self.subTest(margin=margin, right=right), tempfile.TemporaryDirectory() as tmp:
+                src, out = Path(tmp)/'in.docx', Path(tmp)/'out.docx'
+                doc = Document()
+                section = doc.sections[0]
+                section.page_width = Pt(600)
+                section.left_margin = section.right_margin = Pt(margin)
+                p = doc.add_paragraph('Play the video from a USB drive.')
+                p.paragraph_format.left_indent = Pt(80)
+                if right is not None:
+                    p.paragraph_format.right_indent = Pt(right)
+                doc.add_paragraph()
+                table = doc.add_table(rows=1, cols=1)
+                table.autofit = False
+                props = table._tbl.tblPr
+                width = props.find(qn('w:tblW'))
+                width.set(qn('w:type'), 'dxa')
+                width.set(qn('w:w'), '10000')
+                indent = OxmlElement('w:tblInd')
+                indent.set(qn('w:type'), 'dxa')
+                indent.set(qn('w:w'), '1000')
+                props.insert(2, indent)
+                doc.save(src)
+                doc, rows, _ = open_office(src)
+                loc, p, *_ = rows[0]
+                p.text = 'USBメモリーからビデオファイルを再生します。'
+                save_office(src, doc, out, [loc])
+                actual = Document(out).paragraphs[0]
+                self.assertEqual(actual.text, p.text)
+                self.assertEqual(actual.paragraph_format.right_indent, None if expected is None else Pt(expected))
+
+    def test_inserted_lines_use_the_width_of_matching_table_paragraphs(self):
+        from docx.shared import Pt
+        from backend.replacer.word_layout import align_inserted_lines
+        doc=Document()
+        cell=doc.add_table(rows=1,cols=1).cell(0,0)
+        peer=cell.paragraphs[0]
+        peer.text='First instruction'
+        split=cell.add_paragraph('Second instruction\nThird instruction')
+        for p in [peer,split]:
+            p.style='Normal'
+            p.paragraph_format.left_indent=Pt(4)
+        split.paragraph_format.right_indent=Pt(150)
+        peer.paragraph_format.line_spacing=Pt(14)
+        peer.paragraph_format.space_before=Pt(10)
+        split.paragraph_format.space_before=Pt(12)
+        split.paragraph_format.line_spacing=1.0
+        align_inserted_lines(split)
+        self.assertEqual(split.paragraph_format.right_indent,Pt(0))
+        self.assertEqual(split.text,'Second instruction\nThird instruction')
+        self.assertEqual(split.paragraph_format.line_spacing,Pt(24))
+        self.assertEqual(split.paragraph_format.space_before,Pt(0))
+        self.assertEqual(split._p.find('.//'+qn('w:spacing')).get(qn('w:lineRule')),'atLeast')
+
     def test_bookmarks_and_ordinary_inline_emphasis_keep_their_positions(self):
         doc=Document();p=doc.add_paragraph('正文前文');begin=OxmlElement('w:bookmarkStart')
         begin.set(qn('w:id'),'7');begin.set(qn('w:name'),'source-reference');p._p.append(begin)

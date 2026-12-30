@@ -7,6 +7,8 @@ from .text_integrity import command_literal, prose, validate_identifiers
 PRODUCT_REFERENCE_INSTRUCTION = (
     '逐处保留原文明确写出的产品型号。原文只写型号时保留型号，'
     '不要根据邻段、术语表或设备组合猜测它代表哪类设备，也不要把重复出现的型号替换成设备类别。'
+    '同一品牌在全文采用一致的目标语写法。中文品牌名随目标语使用简体或繁体，'
+    '不要以专名为由还原源文字形。保留品牌的拉丁字母大小写。'
 )
 PARAGRAPH_INSTRUCTION = (
     '只翻译当前待译片段，邻段和参考资料只用来理解。'

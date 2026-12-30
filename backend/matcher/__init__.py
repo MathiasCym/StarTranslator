@@ -1,5 +1,6 @@
 """Two-stage checking: confirmed glossary rules, then optional model review."""
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from ..glossary.loader import Glossary
@@ -58,11 +59,13 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
                    references=None, cancel=None, on_finding=None, workers=3, expect_english=False, checkpoint_origin=None,
                    aligned_sources=None, repaired_locations=None):
     from ..parameter_notation import is_fixed_pptx_parameter
+    from ..text_integrity import prose
+    from ..document_translation_policy import automatic
     checked = [s for s in segments if s.source not in ('image','group') and s.text.strip()
-               and not is_fixed_pptx_parameter(s)]
+               and prose(s.text).strip() and not is_fixed_pptx_parameter(s)]
     from ..review_format import attach,normalize_suggestion
     if use_llm:attach(checked)
-    findings = check_rules(checked, glossary)
+    findings = check_rules(checked, glossary, aligned_sources=aligned_sources)
     from ..consistency import check_consistency
     consistency = check_consistency(checked, glossary, references=references, aligned_sources=aligned_sources)
     rule_count = len(findings)
@@ -142,10 +145,33 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
             if advice:
                 reference += '\n【全文用语统一建议；仅供风格参考，不代表原写法错误】\n' + '\n'.join(f'{f.found_text} → {f.suggested}' for f in advice[:6])[:1800]
             return reference
-        def review_one(seg, key, reference, rule_hits):
-            value = _judge_with_retry(seg,glossary,client,reference,rule_hits,cancel)
-            remember_review(seg,key,value)
-            return value
+        completed_requests = 0
+        progress_lock = threading.Lock()
+        def mark_processed(message):
+            nonlocal completed_requests
+            with progress_lock:
+                completed_requests += 1
+                if progress and not (cancel and cancel.is_set()):
+                    progress(completed_requests, len(checked), message)
+
+        def review_group(group):
+            from .batch import review_batch
+            from ..review_format import context
+            results = {}
+            if len(group) > 1 and not (cancel and cancel.is_set()):
+                entries = [(seg, reference + context(seg), rules) for seg, _, reference, rules in group]
+                # The reference already contains each paragraph's page context.
+                results = review_batch(entries, glossary, client, '', shared_lines=True)
+            for seg, key, reference, rules in group:
+                try:
+                    if seg.id not in results:
+                        results[seg.id] = _judge_with_retry(seg,glossary,client,reference,rules,cancel)
+                    remember_review(seg,key,results[seg.id])
+                except Exception as error:
+                    results[seg.id] = error
+                finally:
+                    mark_processed('模型复核中')
+            return results
         # Build page flow caches before threads start; only the merger writes findings.
         for seg in checked: page_context.prompt(seg)
         rules_by_segment = {}
@@ -153,6 +179,16 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
             if finding.method == 'rule': rules_by_segment.setdefault(finding.segment_id, []).append(finding)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='star-review') as pool:
             pending, restored = {}, {}
+            batch_size = 4 if automatic() and getattr(client, 'supports_document_batches', False) else 1
+            group = []
+            def submit_group():
+                if not group:
+                    return
+                future = pool.submit(review_group, tuple(group))
+                for item, _, _, _ in group:
+                    pending[item.id] = future
+                group.clear()
+
             repaired_before = 0
             for seg in checked:
                 ordinal = file_counts.get(seg.file_path,0)
@@ -173,13 +209,14 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
                 cached = cached_review(seg,key,prior_key)
                 if cached is not None:
                     restored[seg.id]=cached
+                    mark_processed('已载入完成的校对结果')
                 else:
-                    # Concurrency overlaps independent, fully contextualized
-                    # reviews; quality does not depend on a batched model reply.
-                    pending[seg.id]=pool.submit(review_one,seg,key,reference,rule_hits)
-            completed_requests=0
-            if progress and restored:
-                progress(0,len(pending),'已载入完成的校对结果，正在检查剩余位置' if pending else '已载入完成的校对结果')
+                    if group and (seg.file_path, seg.slide) != (group[0][0].file_path, group[0][0].slide):
+                        submit_group()
+                    group.append((seg, key, reference, rule_hits))
+                    if len(group) == batch_size:
+                        submit_group()
+            submit_group()
             for seg in checked:
                 if cancel and cancel.is_set():
                     for future in pending.values(): future.cancel()
@@ -188,7 +225,10 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
                     break
                 new_hits = []
                 try:
-                    hits, truncated = restored[seg.id] if seg.id in restored else pending[seg.id].result()
+                    value = restored[seg.id] if seg.id in restored else pending[seg.id].result()[seg.id]
+                    if isinstance(value, Exception):
+                        raise value
+                    hits, truncated = value
                     stats['judged'] += 1
                     file_judged[seg.file_path] = file_judged.get(seg.file_path, 0) + 1
                     if truncated:
@@ -226,9 +266,6 @@ def check_segments(segments, glossary, use_llm=True, client=None, progress=None,
                         stats['warnings'].append(f'{seg.file} 有 1 段未能完成模型复核（{error}）。')
                 if on_finding and new_hits:
                     on_finding([f.to_dict() for f in new_hits])
-                if progress and seg.id in pending:
-                    completed_requests+=1
-                    progress(completed_requests,len(pending),'模型复核中')
         if stats['model_status'] == 'complete':
             stats['unreviewed'] = len(unreviewed)
             if stats['judged'] == 0 and stats['errors']:

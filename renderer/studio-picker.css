@@ -1,9 +1,5 @@
-:root[data-surface=picker] .picker-body { border-color: var(--line); }
-.picker-head { background: var(--rail); color: #f8faff; margin-bottom: 14px; padding-block: 12px; }
-.picker-head h2 { margin: 0; }
-.picker-head img { height: 38px; width: 38px; }
-:root[data-surface=picker] #pickerClose { background: transparent; color: #fff; border-color: #ffffff4d; }
-:root[data-surface=picker] #pickerClose:hover { background: #243e72; color: #fff; }
+:root[data-surface=picker] .picker-body { border: 0; }
+.picker-head { margin-bottom: 14px; }
 .picker-content { background: var(--card); }
 #pickerLocations { background: var(--bg2); border-right: 1px solid var(--line); }
 :root[data-surface=picker] #pickerLocations .btn { background: transparent; border-color: transparent; }

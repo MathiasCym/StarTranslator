@@ -1,8 +1,5 @@
 .community-dialog { width:min(860px,calc(100vw - 40px)); max-width:calc(100vw - 40px); max-height:calc(100dvh - 48px); }
 .community-dialog[open] { display:flex; flex-direction:column; gap:14px; }
-.community-dialog .panel-head { flex-shrink:0; }
-.community-dialog .panel-head h3 { display:flex; align-items:center; gap:12px; }
-.community-dialog .panel-head img { flex-shrink:0; object-fit:contain; }
 .community-body { min-height:0; overflow:auto; padding:0 4px 4px; display:flex; flex-direction:column; gap:14px; }
 .community-body p { margin:0; }
 .community-summary { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:14px; border:1px solid #7bc9f033; border-radius:10px; background:#07142266; }

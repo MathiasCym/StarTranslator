@@ -11,6 +11,7 @@
 - 韩语独立离线包：中韩互译使用 [简体中文→韩语](https://huggingface.co/shun89/opus-mt-zh-ko) 和 [韩语→简体中文](https://huggingface.co/shun89/opus-mt-ko-zh)（Apache 2.0）的 CTranslate2 INT8 转换，韩英互译使用 Argos 数据。独立包包含来源与许可证说明，实际试译范围见本机验收记录。
 - 日语独立离线包：中日互译使用 [简体中文→日语](https://github.com/Helsinki-NLP/Tatoeba-Challenge/tree/master/models/zho-jpn)（CC BY 4.0）和 [日语→简体中文](https://huggingface.co/shun89/opus-mt-ja-zh)（Apache 2.0）的 CTranslate2 INT8 转换，日英互译使用 Argos 数据。独立包包含来源与许可证说明。
 - pypdf：BSD 3-Clause；用于本地读取 PDF 文字层，不提供 OCR。许可证随固定版本的运行库元数据一并分发。
+- pypdfium2 与 PDFium：通过本地 PDF 文字对象读写原版式译稿。Apache 2.0 / BSD 3-Clause 及 PDFium 所含组件的许可文件随运行库分发。
 - OfficeCLI v1.0.155：Apache License 2.0；完整许可位于 vendor/officecli/LICENSE.txt，与组件一同分发。来源与二进制摘要见 backend/skills/sources.json。
 - Humanizer：MIT License，Copyright (c) 2025 Siqi Chen；完整许可位于 backend/skills/LICENSE.humanizer.txt。
 - rcedit：electron/rcedit 项目的构建工具，仅在开发和打包阶段使用；锁定现有已验证的工具摘要，不参与使用者的文档处理。

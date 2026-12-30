@@ -55,6 +55,68 @@
   color: var(--fg);
 }
 :root[data-surface] ::placeholder { color: #64748c; opacity: 1; }
+/* Shared title bar for the file picker and desktop and LAN dialogs. */
+:root[data-surface] .studio-window-head {
+  display: flex; align-items: center; justify-content: flex-start; gap: 14px; padding: 10px 18px;
+  background: var(--rail); color: #f8faff;
+}
+:root[data-surface] .studio-window-head img { width: 44px; height: 44px; object-fit: contain; }
+:root[data-surface] .studio-window-head h2 { margin: 0 0 2px; font-size: 21px; line-height: 26px; }
+:root[data-surface] .studio-window-head .btn {
+  position: relative; width: 44px; height: 44px; padding: 0; font-size: 22px; line-height: 1;
+  -webkit-app-region: no-drag;
+  margin-left: auto; background: transparent; color: #fff; border-color: #ffffff4d;
+}
+/* Include the space around the close button without changing the title bar height. */
+:root[data-surface] .studio-window-head .btn::after {
+  content: ""; position: absolute; inset: -5px; -webkit-app-region: no-drag;
+}
+:root[data-surface] .studio-window-head .btn:hover:not(:disabled) { background: #243e72; color: #fff; border-color: #ffffff80; }
+:root[data-surface] .studio-window-head .btn:focus-visible { outline-color: var(--gold); }
+:root[data-surface] .studio-window {
+  --window-inset: 20px;
+  padding: 0 var(--window-inset) var(--window-inset);
+  color: var(--fg);
+  background: var(--bg);
+  border-color: var(--line);
+}
+:root[data-surface] .studio-window .studio-window-head {
+  margin-inline: calc(-1 * var(--window-inset));
+  flex-shrink: 0;
+}
+/* Let the title bar meet the outer edge, including at fractional display scales. */
+:root[data-surface] :is(.studio-window, #fontDialog) {
+  border: 0;
+  /* Match the background beneath the antialiased curved edge. */
+  background-image: linear-gradient(var(--rail) 20px, transparent 20px);
+  background-attachment: local;
+}
+/* Clip the square header once, at the window's own rounded corners. */
+:root[data-surface] .studio-window.modal-card:not(.report-card) { overflow: auto; }
+:root[data-surface] .studio-window-head h2 { min-width: 0; overflow-wrap: anywhere; }
+:root[data-surface] .studio-window-head :is(img,button) { flex-shrink: 0; }
+:root[data-surface] .studio-window-head .btn:disabled { color: #c6d2e5; background: transparent; }
+:root[data-surface] .studio-window-head .hint { color: #d1e0fd; }
+:root[data-surface] .studio-window .studio-window-head + :is(.results-grid,.output-choices,.hint,.actions,.help-body,.offline-language-groups,#confirmationMessage,p) {
+  margin-top: 16px;
+}
+:root[data-surface] .studio-window .studio-window-head + .help-body { padding-top: 0; }
+:root[data-surface] .studio-window .studio-window-head + #comparisonNote { margin-top: 4px; }
+:root[data-surface] .studio-window .studio-window-head + .lan-dialog-body { margin-top: 6px; }
+:root[data-surface] :is(#comparison, #comparisonDialog, #reportPanel, #multilingualDialog).studio-window {
+  padding: 0 var(--window-inset) var(--window-inset);
+}
+:root[data-surface] .studio-window .pc-surface:fullscreen {
+  padding: 0 var(--window-inset) var(--window-inset);
+}
+@media (max-height: 650px), (max-width: 650px) {
+  :root[data-surface] .studio-window { --window-inset: 14px; }
+}
+@media (max-height: 600px) {
+  :root[data-surface] .studio-window-head { padding: 6px 14px; gap: 10px; }
+  :root[data-surface] .studio-window-head img { width: 40px; height: 40px; }
+  :root[data-surface] .studio-window-head h2 { font-size: 20px; line-height: 24px; }
+}
 :root[data-surface] :is(.btn, .text-translator button) {
   background: var(--card);
   border: 1px solid var(--line);
@@ -134,12 +196,18 @@
   padding: 4px; gap: 16px; overflow: auto; scroll-padding: 8px;
 }
 #textWorkspace .text-toolbar { gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
-#textWorkspace .text-toolbar [data-clear] { margin-left: auto; }
+#textWorkspace .text-toolbar [data-swap] { color:var(--accent2); min-width:40px; }
 #textWorkspace .text-editor-heading { font-weight: 650; }
 #textWorkspace .text-editor-heading [data-count] { font-weight: 400; }
 #textWorkspace .text-editors { grid-auto-rows: minmax(150px,1fr); }
 #textWorkspace .text-editors textarea { border-radius: 11px; background: var(--card); }
 #textWorkspace .text-editors [data-target] { background: var(--bg2); }
+#textWorkspace .text-pane { padding:12px; background:var(--card); border:1px solid var(--line); border-radius:14px; }
+#textWorkspace .text-editors { gap:18px; }
+#textWorkspace .text-pane:focus-within { border-color:var(--accent2); }
+#textWorkspace .text-pane .text-editor-heading { padding-right:2px; }
+#textWorkspace .text-pane .text-editor-heading button { font-weight:500; }
+#textWorkspace .text-feedback:has([data-status]:empty):has([data-error][hidden]):has(progress[hidden]):has(#textOfflineNotice[hidden]) { display:none; }
 #textWorkspace .text-actions { padding-top: 12px; border-top: 1px solid var(--line); }
 #textWorkspace .text-actions [data-start] { min-width: 112px; }
 @media (max-width: 650px) {

@@ -87,6 +87,13 @@ class LanguageTests(unittest.TestCase):
   ref['entries'][0]['maintenance']['ko']={'priority':1,'note':'适用于本语境'}
   self.assertIsNone(text.confirmed_translation('brightness',self.g,ref,'en-US','ko','en-US>ko'))
 
+ def test_chinese_pairs_use_context_even_for_one_approved_term(self):
+  src,dst='zh-CN','zh-Hant-TW'
+  for word,target in [('视频源','視訊來源'),('项目','專案'),('数字','數位'),('场景','場景'),('扩展','擴充')]:
+   ref={'entries':[{'terms':{src:word,dst:target}}]}
+   for a,b,term in [(src,dst,word),(dst,src,target)]:
+    self.assertIsNone(text.confirmed_translation(term,self.g,ref,a,b,a+'>'+b))
+
  def test_official_terms_only_use_a_real_source_target_pair(self):
   ref={'entries':[{'terms':{'zh-CN':'电流降亮','en-US':'current dimming','fr-FR':'variation de luminosité par courant'}},
                   {'terms':{'zh-CN':'缺译项','en-US':'missing entry'}}]}

@@ -118,7 +118,7 @@ def glossary_context(source, reference, src, dst):
         for form in [a]+source_info.get('variants',[]):
             value=normalized(form)
             pattern=re.escape(value) if src in ('zh-CN','zh-Hant-TW','ja-JP','ko','th-TH') else r'(?<!\w)'+re.escape(value)+r'(?!\w)'
-            if re.search(pattern,haystack) and (form,b) not in seen:
+            if value in haystack and re.search(pattern,haystack) and (form,b) not in seen:
                 seen.add((form,b));item={'原词':form,'目标译法':b,'来源':'本机维护' if target_info else row.get('source','官方术语表')}
                 if row.get('guidance'):item['技术使用说明']=row['guidance']
                 if target_info:item.update({'正确别名':target_info.get('variants',[]),'已确认错译':target_info.get('wrong_variants',[]),
@@ -447,6 +447,9 @@ def validate(source, target, src, dst, *, allow_identical=False, document=False)
         if residue:
             raise SourceScriptResidue(f'韩语译文仍含未译汉字（{"、".join(residue[:8])}）。请替换这些原词，保留已译内容。专名原字可放在韩文译名后的括号中。')
     if document:
+        from .parameter_notation import is_model_list
+        if source == target and is_model_list(source):
+            return
         if src!=dst and not allow_identical and source.strip()==target.strip() and document_clauses(source):
             raise ValueError('模型返回了原文，未生成目标语言译文。')
         return
@@ -482,7 +485,8 @@ def validate(source, target, src, dst, *, allow_identical=False, document=False)
         raise ValueError('译文仍与原文相同，未完成所选语言的翻译。')
 
 
-def translate_piece(client, source, reference, src, dst, cancel, *, context='', humanize=False, activity=None, mode='faithful',quality=None,source_scripts=None,terminology=True,on_candidate=None,preserve_lines=False,japanese_register=None):
+def translation_request(source, reference, src, dst, *, context='', humanize=False, mode='faithful',
+                        source_scripts=None, terminology=True, preserve_lines=False, japanese_register=None):
     from . import document_translation_policy as policy
     from .translation_policy import PARAGRAPH_INSTRUCTION, ParagraphBoundaryError
     combined_document=policy.automatic()
@@ -510,15 +514,31 @@ def translate_piece(client, source, reference, src, dst, cancel, *, context='', 
         common+='译文不得沿用中文简化字。品牌和专名可以采用目标语言通用字形或读音，需要保留原字时，把原拼写放在目标语言译名后的括号内。'
     from .parameter_notation import INSTRUCTION
     common+=INSTRUCTION
-    system=f'将{LANGUAGES[src]}完整翻译为{LANGUAGES[dst]}。'+common+'只返回 {"translation":"完整译文"}。'
+    system=f'将{LANGUAGES[src]}完整翻译为{LANGUAGES[dst]}。'+common
     if preserve_lines:system+='输入每行是一个完整待译片段，逐行翻译并用一个换行隔开各行，不合并行、不增加空行。'
-    if mode=='compact':system+='本次用于演示文稿文案压缩：在完整保留全部事实、限定、否定、数字、型号和专名的前提下，优先简洁自然的表达，删除多余措辞；不得概括掉信息。'
+    if document_request and '\v' in source and {src,dst}=={'en-US','ja-JP'}:
+        system+='原稿的软换行是排版边界。整体理解跨行词组，保留各行内容和行数，使用换行符分行，不遗漏词组末尾的单词。'
+    if mode in ('compact','compressed'):system+='本次使用文案压缩：在完整保留全部事实、限定、否定、数字、型号和专名的前提下，优先简洁自然的表达，删除多余措辞；不得概括掉信息。'
     if document_request:system+=PARAGRAPH_INSTRUCTION+policy.natural_writing(source)
     elif humanize:system+='\n'+humanizer_rules()
     else:system+='原文为单词或短词组时，只输出对应词语或词组，不扩写成解释、宣传语或完整长句。'
     if dst=='ja-JP':
         from .japanese_style import instruction
         system+=instruction(japanese_register)
+    return payload,system,common,document_request
+
+
+def translate_piece(client, source, reference, src, dst, cancel, *, context='', humanize=False, activity=None, mode='faithful',quality=None,source_scripts=None,terminology=True,on_candidate=None,preserve_lines=False,japanese_register=None,word_plan=None):
+    from .translation_policy import ParagraphBoundaryError
+    payload,system,common,document_request=translation_request(source,reference,src,dst,context=context,
+        humanize=humanize,mode=mode,source_scripts=source_scripts,terminology=terminology,
+        preserve_lines=preserve_lines,japanese_register=japanese_register)
+    if word_plan is not None:
+        from .replacer.word_layout import WORD_LAYOUT_INSTRUCTION
+        system+=WORD_LAYOUT_INSTRUCTION
+    else:
+        system+='只返回 {"translation":"完整译文"}。'
+    terms=payload.get('相关术语（仅作参考）',[])
     review_system=(f'对照{LANGUAGES[src]}原文，严格复核{LANGUAGES[dst]}译文是否语义完整、语言正确且没有漏译。'+common+
         '检查单位、专业修饰词、品牌重复和限定范围。日文中的汉字不是未译中文，合理的品牌原拼写允许保留。'
         '语法所需的自然标点、正常的格变化、大小写及等价单位（如 Hz/Гц、mm/毫米）不算新增事实或错译；地址后用空格隔开的句点允许保留。'
@@ -565,7 +585,10 @@ def translate_piece(client, source, reference, src, dst, cancel, *, context='', 
                 raise
             check_cancel(cancel)
             if on_candidate:on_candidate(target.strip())
-            if document_request:return target.strip()
+            if document_request:
+                if word_plan is not None:
+                    word_plan.update(break_before=value.get('break_before', []),caption=value.get('caption') is True)
+                return target.strip()
             if activity:activity('正在对照原文复核完整性、术语及目标语言' if terminology else '正在对照原文复核完整性与事实')
             review_context=request['相邻原文（仅供理解）']
             def review(candidate, *, original=None, prior=None):

@@ -2,7 +2,7 @@
 import math
 from .pptx_geometry import walk_shapes,bounds,IDENTITY,has_text_frame
 from .pptx_layout import (Metrics,_defaults,_node,_paragraph_data,_placeholder_chain,_write_typography,
-                          adjustable_paragraph,estimate,through_last_text,EMU_PT)
+                          adjustable_paragraph,unchanged_paragraphs,estimate,through_last_text,EMU_PT)
 
 A='http://schemas.openxmlformats.org/drawingml/2006/main'
 
@@ -80,15 +80,19 @@ def apply_actions(document,issues,changed,native_pages,feedback=None,source_layo
             props=frame._txBody.bodyPr
             if props.get('vert','horz')!='horz' or int(props.get('numCol','1'))!=1:continue
             data=_paragraph_data(shape.text_frame,shape,slide,document)
-            current=max((st[1] for _,pieces,*_ in data if adjustable_paragraph(pieces)
+            source_data=(source_layout or {}).get(key,{}).get('data',[])
+            protected=unchanged_paragraphs(data,source_data)
+            current=max((st[1] for p,pieces,*_ in data if p._p not in protected and adjustable_paragraph(pieces)
                          for r,st in pieces if r.text.strip()),default=0)
             target=item['font_size']
             if not current or not min(current,12)<=target<=96:continue
             factor=target/current
-            source_data=(source_layout or {}).get(key,{}).get('data',[])
             restore_spacing=item.get('restore_source_spacing') is True and len(source_data)==len(data)
             candidate=[]
             for index,(p,pieces,l,rr,i,sp,b) in enumerate(data):
+                if p._p in protected:
+                    candidate.append(data[index])
+                    continue
                 if adjustable_paragraph(pieces):
                     pieces=[(r,(st[0],st[1]*factor,*st[2:])) for r,st in pieces]
                 elif restore_spacing and not p.text.strip():
@@ -152,15 +156,16 @@ def apply_actions(document,issues,changed,native_pages,feedback=None,source_layo
             document._star_visual_geometry=approved
             shape.width,shape.height=after_extent
             frame.word_wrap=wrap
+            writable=[row for row in candidate if row[0]._p not in protected]
             if restore_spacing:
                 # Absence in the original means inherit rather than keep a
                 # direct spacing override written during the draft fit.
-                for paragraph,_,*_,spacing,_ in candidate:
+                for paragraph,_,*_,spacing,_ in writable:
                     ppr=_node(paragraph._p,'pPr')
                     for name in ('lnSpc','spcBef','spcAft'):
                         node=_node(ppr,name) if ppr is not None else None
                         if name not in spacing and node is not None:ppr.remove(node)
-            _write_typography(candidate,1,False,restore_spacing,0,True)
+            _write_typography(writable,1,False,restore_spacing,0,True)
             from pptx.enum.text import MSO_AUTO_SIZE
             frame.auto_size=MSO_AUTO_SIZE.NONE
             modified[(number,key)]=new_ink

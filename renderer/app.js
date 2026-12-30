@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id)
 const state = { mode: 'translate', files: [], references: [], pairs: {}, report: null, selected: new Set(),
   direction: localStorage.getItem('nova.direction') || 'zh-en',
+  checkDirection: localStorage.getItem('nova.checkDirection') || 'zh-en',
   offlineDirection: localStorage.getItem('nova.offlineDirection') || 'zh-en',
   outputDir: localStorage.getItem('nova.exportDir') || '', job: null, busy: false, outputs: [], edits: {}, exportRecords: [], savedReviewFiles: new Set() }
 let lastSequence = -1, modelProvider = 'compatible'
@@ -10,6 +11,9 @@ const esc = value => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&
 const basename = path => String(path || '').split(/[\\/]/).pop()
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 let textViewSnapshot = null
+const queues = { documents: state.files, image: [] }
+let imageSettings = { direction: 'zh-en', offlineDirection: 'zh-en', offline: false }
+let documentSettings = null
 function textSurface(open) {
   if (open) {
     if (state.busy || state.exportBusy || state.choosingOutput) { toast('请先完成当前文档任务。'); return false }
@@ -23,13 +27,17 @@ function textSurface(open) {
     document.body.classList.remove('text-view')
     if (previous) { document.body.classList.toggle('results-view',previous.results); $('reportModal').hidden = !previous.reportOpen }
   }
-  $('workspaceHint').textContent = open ? '' : state.mode === 'check' ? '校准术语，打磨表达' : '专业译法，贯穿全文'
-  for (const [id,active] of [['modeCheck',!open && state.mode === 'check'],['modeTranslate',!open && state.mode === 'translate'],['openTextTranslation',open]]) {
+  $('workspaceHint').textContent = open || state.mode === 'image' ? '' : state.mode === 'check' ? '校准术语，打磨表达' : '专业译法，贯穿全文'
+  for (const [id,active] of [['modeCheck',!open && state.mode === 'check'],['modeTranslate',!open && state.mode === 'translate'],['modeImage',!open && state.mode === 'image'],['openTextTranslation',open]]) {
     $(id).classList.toggle('active',active); $(id).setAttribute('aria-pressed',String(active))
   }
   return true
 }
 const textEditor = window.StarTextTranslation.mount({ button: $('openTextTranslation'), host: $('textWorkspace'), request: callApi, prefix: '/api/jobs', languagesPath:'/api/text/languages',
+  readImage: async language => {
+    const [path] = await window.api.pickImages()
+    if (path) return (await callApi('POST', '/api/image/text', {path,language})).text
+  },
   openLanguagePacks,
   onOpen: () => textSurface(true), onClose: () => textSurface(false), ready: async () => {
     for (let attempt = 0; attempt < 60; attempt++) { if (await window.api.backendPort()) return; await delay(500) }
@@ -76,13 +84,22 @@ window.api.onMaximizeChange(value => document.body.classList.toggle('maximized',
 action('winMin', () => window.api.minimize())
 action('winMax', () => window.api.toggleMaximize())
 action('winClose', () => window.api.closeWindow())
+function currentOutputFolder() {
+  return state.outputDir || (state.files.length === 1 ? state.files[0].replace(/[^\\/]+$/, '') : '')
+}
 function renderOutputLocation() {
-  const current = $('outputLocation').options.namedItem('selectedOutput')
-  current.hidden = !state.outputDir
-  current.textContent = basename(state.outputDir) || state.outputDir
-  $('outputLocation').value = state.outputDir ? 'current' : 'source'
-  $('outputLocation').title = state.outputDir || '原文件所在文件夹'
-  $('outputDir').value = state.outputDir
+  const folder = currentOutputFolder()
+  const trimFolder = value => value.replace(/[\\/]+$/, '').replace(/^([A-Za-z]:)$/, '$1\\')
+  const path = trimFolder(folder)
+  const name = basename(path)
+  const parent = trimFolder(path.slice(0, path.length - name.length))
+  const label = state.outputDir ? (parent ? name : folder) : '原文件所在文件夹'
+  $('selectedOutput').textContent = label
+  $('outputParent').textContent = state.outputDir ? parent : path
+  $('outputParent').hidden = !$('outputParent').textContent
+  $('resetOutput').hidden = !state.outputDir
+  $('outputLocation').title = folder || label
+  $('outputLocation').setAttribute('aria-label', '更改保存位置，当前为' + (folder || label))
 }
 renderOutputLocation()
 const workAreas = {
@@ -109,7 +126,7 @@ action('openWorkspace', () => {
   const inDocuments = $('workbench').dataset.page === 'documents'
   setWorkArea('documents')
   if (inDocuments && textViewSnapshot) leaveTextSurface()
-  const currentTab = textViewSnapshot ? $('openTextTranslation') : state.mode === 'check' ? $('modeCheck') : $('modeTranslate')
+  const currentTab = textViewSnapshot ? $('openTextTranslation') : $(state.mode === 'image' ? 'modeImage' : state.mode === 'check' ? 'modeCheck' : 'modeTranslate')
   currentTab.focus({ preventScroll: true })
 })
 action('openHistory', () => {
@@ -123,33 +140,56 @@ action('openLexicon', () => {
 
 function setMode(mode) {
   if (state.busy || state.exportBusy) return
+  const image = mode === 'image'
+  if (state.mode !== mode) {
+    if (image || state.mode === 'image') {
+      queues[image ? 'documents' : 'image'] = state.files
+      state.files = queues[image ? 'image' : 'documents']
+      const current = {direction:state.direction, offlineDirection:state.offlineDirection, offline:$('documentEngineOffline').checked}
+      const next = image ? imageSettings : documentSettings
+      if (image) documentSettings = current
+      else imageSettings = current
+      state.direction = next.direction
+      state.offlineDirection = next.offlineDirection
+      $(next.offline ? 'documentEngineOffline' : 'documentEngineConfigured').checked = true
+    }
+  }
   state.mode = mode; state.report = null; state.selected.clear()
   state.edits = {}; state.outputs = []; state.exportRecords = []; state.savedReviewFiles.clear()
   $('modeCheck').classList.toggle('active', mode === 'check'); $('modeTranslate').classList.toggle('active', mode === 'translate')
   $('modeCheck').setAttribute('aria-pressed', String(mode === 'check')); $('modeTranslate').setAttribute('aria-pressed', String(mode === 'translate'))
-  $('workspaceHint').textContent = mode === 'check' ? '校准术语，打磨表达' : '专业译法，贯穿全文'
-  const [sourceLanguage,targetLanguage] = StarDocumentLanguages.pair(state.direction)
+  $('modeImage').classList.toggle('active', image)
+  $('modeImage').setAttribute('aria-pressed', String(image))
+  $('workspaceHint').textContent = image ? '' : mode === 'check' ? '校准术语，打磨表达' : '专业译法，贯穿全文'
+  const [sourceLanguage,targetLanguage] = StarDocumentLanguages.pair(mode === 'check' ? state.checkDirection : state.direction)
   const languageName = StarDocumentLanguages.names[mode === 'check' ? targetLanguage : sourceLanguage]
   $('dropTitle').textContent = mode === 'check' ? '添加' + (targetLanguage === 'en-US' ? '英文' : languageName) + '译文' : '添加原稿'
-  StarDocumentLanguages.configure($('documentDirection'),'check',state.direction)
+  StarDocumentLanguages.configure($('documentDirection'),'check',state.checkDirection)
   configureDocumentPair()
   $('documentCheckLanguage').hidden = mode !== 'check'
-  $('documentTranslationLanguages').hidden = mode !== 'translate'
-  $('documentEngineField').hidden = mode !== 'translate'
+  $('documentTranslationLanguages').hidden = mode === 'check'
+  $('documentEngineField').hidden = mode === 'check'
+  $('referencesPanel').hidden = image
+  $('imageOption').hidden = mode !== 'translate'
+  $('parallelOption').hidden = image
+  $('dropTitle').textContent = image ? '添加图片' : $('dropTitle').textContent
+  $('dropzone').querySelector('.dz-copy p').textContent = image ? '拖入图片，可一次添加多张' : '拖入文档，可一次添加多份'
+  const formats = $('dropzone').querySelector('.hint')
+  formats.textContent = image ? 'PNG · JPG · BMP · WebP' : 'Word · PPT · PDF · Excel · 文本等'
+  formats.title = image ? '译图保存为 PNG' : '还支持 Markdown、HTML、JSON、EPUB 和字幕。PDF 可输出 Word 或原版式 PDF，扫描件需先识别。'
+  $('pickBtn').lastChild.textContent = image ? '选择图片' : '选择文档'
+  $('filePanel').querySelector('h3').firstChild.textContent = image ? '待处理图片 ' : '待处理文档 '
   $('llmOption').hidden = mode !== 'check'
   $('translationOptions').hidden = mode !== 'translate' || !state.files.some(path => /\.pptx$/i.test(path))
   $('runBtn').textContent = mode === 'check' ? '开始校对' : '开始翻译'
-  $('runBtn').classList.toggle('primary', mode === 'check')
+  $('runBtn').classList.toggle('primary', mode !== 'translate')
   $('runBtn').classList.toggle('ghost', mode === 'translate')
   $('runCombined').hidden = mode !== 'translate'
   showWorkspace()
 }
 $('documentDirection').onchange = () => {
-  const [previousSource] = StarDocumentLanguages.pair(state.direction)
-  const [,target] = StarDocumentLanguages.pair($('documentDirection').value)
-  const source = previousSource === target ? (target === 'zh-CN' ? 'en-US' : 'zh-CN') : previousSource
-  state.direction = StarDocumentLanguages.direction(source,target)
-  localStorage.setItem('nova.direction', state.direction); setMode(state.mode)
+  state.checkDirection = $('documentDirection').value
+  localStorage.setItem('nova.checkDirection', state.checkDirection); setMode(state.mode)
 }
 function changeDocumentLanguages() {
   const offline=$('documentEngineOffline').checked
@@ -160,7 +200,8 @@ function changeDocumentLanguages() {
   if (source===target) target=previousSource!==source ? previousSource : Object.keys(StarDocumentLanguages.names).find(code=>code!==source)
   target=StarDocumentLanguages.preferredTarget(source,target,offline)
   state[key]=StarDocumentLanguages.direction(source,target)
-  localStorage.setItem('nova.'+key,state[key]);setMode(state.mode)
+  if (state.mode !== 'image') localStorage.setItem('nova.'+key,state[key])
+  setMode(state.mode)
 }
 function configureDocumentPair() {
   const offline=$('documentEngineOffline').checked
@@ -207,6 +248,7 @@ async function returnToWorkspace() {
 }
 action('modeCheck', () => requestMode('check'))
 action('modeTranslate', () => requestMode('translate'))
+action('modeImage', () => requestMode('image'))
 action('backBtn', async () => { if (await confirmResultNavigation('关闭报告后返回任务概览，报告、勾选状态和替换文本编辑都会保留，可再次打开报告继续处理。', '返回任务概览')) { $('reportModal').hidden = true; renderCheckCompletion() } })
 action('viewReport', openReport); action('reviewCompleteBack', returnToWorkspace)
 action('finishTranslation', returnToWorkspace)
@@ -240,21 +282,108 @@ function addFiles(paths, reference = false) {
   const list = reference ? state.references : state.files
   for (const path of paths) {
     if (DocumentInput.isTemporaryOfficeFile(path)) { toast(DocumentInput.temporaryFileMessage, true); continue }
-    if (!DocumentInput.supported(path)) { toast(DocumentInput.formatsMessage, true); continue }
+    if (state.mode === 'image' && list === state.files) {
+      if (!DocumentInput.image(path)) { toast('请选择 PNG、JPG、BMP 或 WebP 图片。', true); continue }
+    } else if (!DocumentInput.supported(path)) { toast(DocumentInput.formatsMessage, true); continue }
     if (!list.includes(path)) list.push(path)
   }
   renderFiles()
 }
+const directPdf = new Set()
+const pdfModes = new Map()
+const pdfModal = $('pdfModal')
+const pptModal = $('pptModal')
+
+function openPdfSettings(event) {
+  const index = Number(event.currentTarget.dataset.pdfSettings)
+  const path = state.files[index]
+  const offline = $('documentEngineOffline').checked
+  const output = () => document.querySelector('[name=pdfOutput]:checked').value
+  const mode = () => document.querySelector('[name=pdfMode]:checked').value
+  const updateChoices = () => {
+    $('pdfTranslationOptions').hidden = output() !== 'pdf' || offline
+    $('pdfFontSettings').hidden = output() !== 'word'
+  }
+  $('pdfFile').textContent = basename(path)
+  $('pdfFile').title = path
+  document.querySelector(`[name=pdfOutput][value=${directPdf.has(path) ? 'pdf' : 'word'}]`).checked = true
+  document.querySelector(`[name=pdfMode][value=${pdfModes.get(path) || 'faithful'}]`).checked = true
+  pdfModal.querySelectorAll('[name=pdfOutput]').forEach(input => { input.onchange = updateChoices })
+  updateChoices()
+  function close(applied) {
+    pdfModal.hidden = true
+    if (!applied) return
+    if (output() === 'pdf') {
+      directPdf.add(path)
+      if (!offline) pdfModes.set(path, mode())
+    } else {
+      directPdf.delete(path)
+      pdfModes.delete(path)
+    }
+    renderFiles()
+    $('filelist').querySelector(`[data-pdf-settings="${index}"]`)?.focus({preventScroll: true})
+  }
+  $('applyPdfSettings').onclick = () => close(true)
+  $('closePdfSettings').onclick = () => close(false)
+  $('pdfFontSettings').onclick = () => {
+    close(true)
+    documentFonts.open(path)
+  }
+  pdfModal.hidden = false
+}
+
+function openPptSettings(event) {
+  const index = event.currentTarget.closest('li').querySelector('[data-pair]').dataset.pair
+  const mode = document.querySelector('[name=translationMode]:checked')
+  const notes = $('includePptNotes').checked
+  function close(applied) {
+    pptModal.hidden = true
+    if (!applied) {
+      mode.checked = true
+      $('includePptNotes').checked = notes
+    }
+    renderFiles()
+    $('filelist').querySelector('[data-pair="' + index + '"]')?.closest('li').querySelector('[data-ppt-settings]')?.focus({preventScroll: true})
+  }
+  $('applyPptSettings').onclick = () => close(true)
+  $('closePptSettings').onclick = () => close(false)
+  pptModal.hidden = false
+}
+
+function fileOptions(path, index) {
+  if (/\.pptx$/i.test(path)) {
+    return `<button type="button" class="btn ghost sm file-option" data-ppt-settings aria-haspopup="dialog"><svg class="action-icon" aria-hidden="true" focusable="false"><use href="#icon-slides"/></svg>PPT 设置</button>`
+  }
+  if (state.mode !== 'translate') return ''
+  const font = `<button type="button" class="btn ghost sm file-option" data-font="${index}" aria-haspopup="dialog" aria-pressed="${documentFonts.configured(path)}" aria-label="${esc(basename(path))} 的字体设置"><svg class="action-icon" aria-hidden="true" focusable="false"><use href="#icon-font"/></svg>字体设置</button>`
+  if (/\.docx$/i.test(path)) return font
+  if (!/\.pdf$/i.test(path)) return ''
+  const compressed = !$('documentEngineOffline').checked && pdfModes.get(path) === 'compressed'
+  const summary = directPdf.has(path) ? (compressed ? 'PDF · 文案压缩' : 'PDF') : 'Word'
+  return `<button type="button" class="btn ghost sm file-option" data-pdf-settings="${index}" aria-haspopup="dialog"
+    title="译为 ${summary}" aria-label="${esc(basename(path))} 的 PDF 设置，译为 ${summary}"><svg class="action-icon" aria-hidden="true" focusable="false"><use href="#icon-document"/></svg>PDF 设置</button>`
+}
+
 function renderFiles() {
+  renderOutputLocation()
+  for (const path of directPdf) {
+    if (state.mode === 'translate' && !state.files.includes(path)) {
+      directPdf.delete(path)
+      pdfModes.delete(path)
+    }
+  }
+  if (state.mode === 'translate') documentFonts.update(state.mode, state.files.filter(path => !directPdf.has(path)), $('documentTarget').value)
   const hasPresentation = state.files.some(path => /\.pptx$/i.test(path))
+  if (!hasPresentation) pptModal.hidden = true
+  if (state.mode !== 'translate' || !state.files.some(path => /\.pdf$/i.test(path))) pdfModal.hidden = true
   $('speakerNotesOption').hidden = !hasPresentation
-  if (!hasPresentation) $('includePptNotes').checked = false
+  if (!hasPresentation && state.mode === 'translate') $('includePptNotes').checked = false
   const offline = $('documentEngineOffline').checked
   $('openDocumentLanguagePacks').hidden = !offline
-  $('documentOfflineNotice').hidden = !offline || state.mode !== 'translate'
+  $('documentOfflineNotice').hidden = !offline || state.mode === 'check'
   $('translationOptions').hidden = state.mode !== 'translate' || !hasPresentation || offline
-  if (!hasPresentation) {
-    document.querySelector('[name=translationMode][value=faithful]').checked = true
+  if ($('translationOptions').hidden) {
+    if (state.mode === 'translate' && !hasPresentation) document.querySelector('[name=translationMode][value=faithful]').checked = true
     $('translationOptions').querySelector('.translation-help-button').setAttribute('aria-expanded', 'false')
     $('translationOptions').querySelector('.translation-help').hidden = true
   }
@@ -263,7 +392,24 @@ function renderFiles() {
   $('runBtn').disabled = !state.files.length || state.busy
   $('runCombined').disabled = !state.files.length || state.busy
   $('runCombined').title = offline ? '离线翻译并用本机词库校对术语' : ''
-  $('filelist').innerHTML = state.files.map((path, i) => `<li><div class="ico ${/\.docx$/i.test(path) ? 'doc' : 'ppt'}">${esc(path.split('.').pop().toUpperCase())}</div><div class="file-copy"><div class="fname">${esc(basename(path))}</div><div class="fpath">${esc(path)}</div></div><select data-pair="${i}" aria-label="对应原文或对照稿"><option value="">不指定对应稿</option>${state.references.filter(r => r !== path).map(r => `<option value="${esc(r)}"${state.pairs[path] === r ? ' selected' : ''}>${esc(basename(r))}</option>`).join('')}</select><button class="btn ghost sm" data-remove="${i}" aria-label="移除文件">×</button></li>`).join('')
+  $('filelist').innerHTML = state.files.map((path, i) => {
+    const options = fileOptions(path, i)
+    const type = /\.docx$/i.test(path) ? 'doc' : /\.pdf$/i.test(path) ? 'pdf' : 'ppt'
+    const choices = state.references.filter(r => r !== path).map(r =>
+      `<option value="${esc(r)}"${state.pairs[path] === r ? ' selected' : ''}>${esc(basename(r))}</option>`).join('')
+    return `<li>
+      <div class="ico ${type}">${esc(path.split('.').pop().toUpperCase())}</div>
+      <div class="file-copy"><div class="fname">${esc(basename(path))}</div><div class="fpath">${esc(path)}</div></div>
+      ${state.mode === 'image' ? '' : `<select data-pair="${i}" aria-label="对应原文或对照稿"><option value="">不指定对应稿</option>${choices}</select>`}
+      <button class="btn ghost sm" data-remove="${i}" aria-label="移除文件">×</button>
+      ${options ? `<div class="file-options">${options}</div>` : ''}
+    </li>`
+  }).join('')
+  $('filelist').querySelectorAll('[data-font]').forEach(button => {
+    button.onclick = () => documentFonts.open(state.files[Number(button.dataset.font)])
+  })
+  $('filelist').querySelectorAll('[data-ppt-settings]').forEach(button => { button.onclick = openPptSettings })
+  $('filelist').querySelectorAll('[data-pdf-settings]').forEach(button => { button.onclick = openPdfSettings })
   $('filelist').querySelectorAll('[data-remove]').forEach(button => { button.onclick = () => { state.files.splice(Number(button.dataset.remove), 1); renderFiles() } })
   $('filelist').querySelectorAll('[data-pair]').forEach(select => { select.onchange = () => { state.pairs[state.files[Number(select.dataset.pair)]] = select.value } })
   $('referenceCount').textContent = state.references.length ? `（${state.references.length} 份）` : '（可选）'
@@ -273,24 +419,32 @@ function renderFiles() {
     for (const copy of list.querySelectorAll('.file-copy')) copy.title = copy.querySelector('.fpath')?.textContent || ''
   }
 }
-action('pickBtn', async () => addFiles(await window.api.pickFiles()))
-action('addMore', async () => addFiles(await window.api.pickFiles()))
+const pickInputs = async () => addFiles(await (state.mode === 'image' ? window.api.pickImages() : window.api.pickFiles()))
+action('pickBtn', pickInputs)
+action('addMore', pickInputs)
 action('clearFiles', () => { state.files = []; renderFiles() })
 action('addReference', async () => addFiles(await window.api.pickReferences(), true))
 action('clearReferences', () => { state.references = []; state.pairs = {}; renderFiles() })
-async function chooseOutputLocation() {
-  const select = $('outputLocation')
-  try {
-    if (select.value === 'source') state.outputDir = ''
-    else if (select.value === 'custom') {
-      const selected = await window.api.pickDirectory(state.outputDir)
-      if (selected) state.outputDir = selected
-    }
-    localStorage.setItem('nova.exportDir', state.outputDir)
-  } catch (error) { toast(error.message, true) }
-  finally { renderOutputLocation() }
+function setOutputLocation(folder) {
+  localStorage.setItem('nova.exportDir', folder)
+  state.outputDir = folder
+  renderOutputLocation()
 }
-$('outputLocation').onchange = chooseOutputLocation
+action('outputLocation', async () => {
+  const button = $('outputLocation')
+  button.disabled = true
+  try {
+    const selected = await window.api.pickDirectory(currentOutputFolder())
+    if (selected) setOutputLocation(selected)
+  } finally {
+    button.disabled = false
+    button.focus({ preventScroll: true })
+  }
+})
+action('resetOutput', () => {
+  setOutputLocation('')
+  $('outputLocation').focus({ preventScroll: true })
+})
 $('documentEngineChoice').onchange = () => { configureDocumentPair(); renderFiles() }
 const dropzone = $('dropzone')
 for (const name of ['dragenter', 'dragover']) dropzone.addEventListener(name, event => { event.preventDefault(); dropzone.classList.add('over') })
@@ -304,21 +458,22 @@ function busy(value) {
   $('documentEngineChoice').disabled = value
   $('translationOptions').disabled = value
   $('jobProgressTrack').classList.toggle('active', value)
-  for (const id of ['modeCheck', 'modeTranslate', 'openTextTranslation', 'documentDirection', 'documentSource', 'documentTarget', 'openModel']) $(id).disabled = value
+  for (const id of ['modeCheck', 'modeTranslate', 'modeImage', 'openTextTranslation', 'documentDirection', 'documentSource', 'documentTarget', 'openModel']) $(id).disabled = value
   $('runCombined').disabled = value || !state.files.length
   $('jobPanel').hidden = !value; $('runBtn').disabled = value || !state.files.length
   lexiconEditor.documentActivityChanged()
 }
 async function runTask(combined = false, restored = null) {
   if (state.busy || state.choosingOutput || (!restored && !state.files.length)) return
-  let kind = restored?.kind || (combined && state.mode === 'translate' ? 'translate_review' : state.mode)
+  const image = state.mode === 'image'
+  let kind = restored?.kind || (combined && state.mode === 'translate' ? 'translate_review' : image ? 'translate' : state.mode)
   const offline = restored ? restored.translation_engine === 'offline' : kind !== 'check' && $('documentEngineOffline').checked
   let combinedOutput = restored?.combined_output || 'both'
   if (kind === 'translate_review' && !restored) {
     combinedOutput = await chooseCombinedOutput(offline)
     if (!combinedOutput) return
   }
-  const submitted = restored ? {paths:restored.paths,references:restored.references || [],pairs:restored.pairs || {}} : { paths: state.files.slice(), references: state.references.slice(), pairs: { ...state.pairs } }
+  const submitted = restored ? {paths:restored.paths,references:restored.references || [],pairs:restored.pairs || {}} : { paths: state.files.slice(), references: image ? [] : state.references.slice(), pairs: image ? {} : { ...state.pairs } }
   state.job = null; state.lastFailure = ''; state.report = null; state.outputs = []; state.exportRecords = []
   $('taskFailurePanel').hidden = true
   busy(true); $('workspace').hidden = true; $('reportModal').hidden = true; $('reviewCompletePanel').hidden = true; $('translationPanel').hidden = true
@@ -327,9 +482,24 @@ async function runTask(combined = false, restored = null) {
   $('liveFindings').hidden = true; $('liveFindings').innerHTML = ''
   $('jobStages').hidden = kind !== 'translate_review'; renderJobPhase({ phase: 'preparing' })
   try {
-    state.job = await callApi('POST', '/api/jobs', restored || { kind, ...submitted, direction: offline ? state.offlineDirection : state.direction,
+    const request = restored || { kind, ...submitted, direction: kind === 'check' ? state.checkDirection : offline ? state.offlineDirection : state.direction,
+      include_images: state.mode === 'translate' && $('includeImages').checked,
+      ...(kind === 'check' || image ? {} : documentFonts.options()),
+      ...(!image && kind !== 'check' && directPdf.size ? {direct_pdf: [...directPdf]} : {}),
+      ...(!image && !offline && kind !== 'check' && directPdf.size ? {
+        pdf_modes: Object.fromEntries([...directPdf].map(path => [path, pdfModes.get(path) || 'faithful']))
+      } : {}),
       ...(offline ? {translation_engine:'offline'} : {}),
-      translation_mode:document.querySelector('[name=translationMode]:checked').value, combined_output: combinedOutput, use_llm: !offline && $('useLlm').checked, include_ppt_notes: $('includePptNotes').checked, workers:$('parallelWork').checked?3:1,output_dir: state.outputDir || null })
+      translation_mode:state.mode === 'translate' && !offline ? document.querySelector('[name=translationMode]:checked').value : 'faithful', combined_output: combinedOutput, use_llm: !offline && (kind !== 'check' || $('useLlm').checked), include_ppt_notes: !image && state.files.some(path => /\.pptx$/i.test(path)) && $('includePptNotes').checked, workers:$('parallelWork').checked?3:1,output_dir: state.outputDir || null }
+    let job = await callApi('POST', '/api/jobs', request)
+    if (job.language_prompt) {
+      const proceed = await AppDialogs.ask({ title: '来源语种不符，继续翻译？',
+        message: StarDocumentLanguages.mismatchMessage(job.language_prompt),
+        accept: '按原方向继续', cancel: '返回调整' })
+      if (!proceed) { showWorkspace(); $('documentSource').focus(); return }
+      job = await callApi('POST', '/api/jobs', { ...request, confirm_source_language: true })
+    }
+    state.job = job
     let failures = 0
     while (['queued','running'].includes(state.job.status)) {
       await delay(600)
@@ -389,9 +559,14 @@ function renderJobPhase(job) {
   }
   track.classList.toggle('indeterminate', percent === null)
   progress.setAttribute('aria-valuetext', percent === null ? phase + '中' : phase + '：' + Math.round(progress.value) + '%')
+  const stage = String(job.phase || '')
+  const group = stage.startsWith('format') || ['output_check','final_audit','final_layout'].includes(stage) ? 'format'
+    : ['terminology','replace'].includes(stage) ? 'check'
+    : ['write','validate','preflight_output','final_image_text','publish'].includes(stage) ? 'export'
+    : ['repair','layout','consistency','image_text'].includes(stage) ? 'translate'
+    : stage
   $('jobStages').querySelectorAll('[data-phase]').forEach(chip => {
-    const stage=String(job.phase||'')
-    const active = chip.dataset.phase === (stage.startsWith('format')||['output_check','final_audit','final_layout'].includes(stage)?'format':['terminology','replace'].includes(stage)?'check':['write','validate','preflight_output','publish'].includes(stage)?'export':['repair','layout','consistency','image_text'].includes(stage)?'translate':stage)
+    const active = chip.dataset.phase === group
     chip.classList.toggle('active', active)
     if (active) chip.setAttribute('aria-current', 'step'); else chip.removeAttribute('aria-current')
   })
@@ -680,7 +855,16 @@ function showTranslation(result, cancelled) {
     $('translationTitle').textContent = '已保存待补译稿'
     $('translationNotice').textContent = untranslated ? `已保留可用译文，另有 ${untranslated} 处待补译。` : '可打开当前译稿查看待核对内容。'
   }
-  $('translationFiles').innerHTML = result.outputs.map(translationFileCard).join('')
+  const pictures = result.outputs.length > 0 && result.outputs.every(o => DocumentInput.image(o.source))
+  $('translationPanel').classList.toggle('image-results', pictures)
+  $('finishTranslation').textContent = pictures ? '返回图片翻译' : '返回文档'
+  if (pictures) {
+    const issues = result.outputs.reduce((n, file) => n + (file.warnings?.length || 0), 0)
+    $('translationTitle').textContent = cancelled ? '图片翻译已取消' : issues || result.errors.length ? '部分图片文字待核对' : '图片翻译完成'
+    $('translationNotice').textContent = `已保存 ${result.outputs.length} 张译图${issues ? ` · ${issues} 处保留原文` : ''}`
+  }
+  $('translationFiles').innerHTML = result.outputs.map(pictures ? imageFileCard : translationFileCard).join('')
+  if (pictures) result.outputs.forEach((file, index) => showImagePair(index))
   $('translationFiles').querySelectorAll('[data-open]').forEach(button => {
     button.onclick = () => openResult('openFile', result.outputs[Number(button.dataset.open)].path)
   })
@@ -692,24 +876,70 @@ function showTranslation(result, cancelled) {
   $('translationErrorList').innerHTML = result.errors.map(error =>
     `<li>${esc(error.path ? basename(error.path) + ' · ' : '')}${esc(error.error || '未提供错误说明')}</li>`).join('')
   $('translationExportLog').hidden = !result.errors.length
-  $('translationResume').hidden = !resumable
+  $('translationResume').hidden = pictures || !resumable
   $('translationResume').textContent = savedPendingDraft ? '继续补译' : result.delivery_deferred ? '继续任务' : !cancelled && result.automatic_combined && result.outputs.length && result.outputs.every(o=>o.auto_exported) ?
     (untranslated ? '继续补译' : initialPending ? '补交初稿' : '继续检查') : '从断点继续'
   $('translationErrors').hidden = !result.errors.length
   $('reviewTranslation').disabled = !result.outputs.length
   $('reviewTranslation').textContent = combined ? '再次校对' : '继续校对译文'
-  $('reviewTranslation').hidden = !!result.automatic_combined || savedPendingDraft || resumable || !result.outputs.length
+  $('reviewTranslation').hidden = !!result.automatic_combined || savedPendingDraft || resumable || !result.outputs.length || result.outputs.some(o => DocumentInput.image(o.path))
+}
+function imageFileCard(file, index) {
+  const warnings = file.warnings || []
+  const notes = warnings.length ? `<details class="output-notes"><summary>查看保留原文的位置（${warnings.length} 处）</summary>
+    <ul>${warnings.map(w => `<li>${esc(w.text)} · ${esc(w.reason)}</li>`).join('')}</ul></details>` : ''
+  return `<li class="output-file" data-picture="${index}">
+    <div class="output-file-header"><strong class="output-file-identity">${esc(basename(file.path))}</strong>
+      <div class="row-actions"><button class="btn ghost sm" data-size aria-pressed="false">放大查看</button>
+        <button class="btn ghost sm" data-folder="${index}">所在位置</button>
+        <button class="btn primary sm" data-open="${index}">打开译图</button></div>
+    </div>
+    <div class="image-pair">
+      <figure><figcaption>原图</figcaption><div><img alt="原图" data-side="source"></div></figure>
+      <figure><figcaption>译图</figcaption><div><img alt="译图" data-side="path"></div></figure>
+    </div>
+    <p class="image-preview-error" role="status" hidden></p>${notes}
+  </li>`
+}
+async function showImagePair(index) {
+  const card = $('translationFiles').querySelector(`[data-picture="${index}"]`)
+  const button = card.querySelector('[data-size]')
+  const pair = card.querySelector('.image-pair')
+  const views = [...pair.querySelectorAll('figure > div')]
+  button.onclick = () => {
+    const full = pair.classList.toggle('full-size')
+    button.textContent = full ? '适合窗口' : '放大查看'
+    button.setAttribute('aria-pressed', String(full))
+  }
+  views.forEach((view, i) => view.onscroll = () => {
+    const other = views[1-i]
+    if (other.scrollLeft !== view.scrollLeft) other.scrollLeft = view.scrollLeft
+    if (other.scrollTop !== view.scrollTop) other.scrollTop = view.scrollTop
+  })
+  try {
+    const preview = await callApi('GET', `/api/jobs/${state.job.id}/image/${index}`)
+    for (const image of pair.querySelectorAll('img')) image.src = preview[image.dataset.side]
+  } catch (error) {
+    pair.hidden = true
+    button.hidden = true
+    const message = card.querySelector('.image-preview-error')
+    message.textContent = '预览加载失败，请打开译图查看。'
+    message.hidden = false
+  }
 }
 function translationFileCard(file, index) {
   const pending = file.untranslated || 0
   const partial = file.partially_translated || 0
   const label = pending || file.draft_pending ? '待补译稿' : file.draft || file.staged ? '初稿' : ''
   const reviewItems = file.review_items || []
+  const terms = file.terminology_pending || []
   const notes = file.warnings || []
   const status = [Number.isInteger(file.translated) && file.translated > 0 && `已译 ${file.translated} 段`,
     partial && `${partial} 段已保留部分译文`, pending && `${pending} 处待补译`].filter(Boolean)
   const issues = reviewItems.length ? `<details class="output-notes"><summary>查看待核对内容（${reviewItems.length} 处）</summary>
     <ul>${reviewItems.map(translationIssue).join('')}</ul></details>` : ''
+  const terminology = terms.length ? `<details class="output-notes"><summary>待核对术语（${terms.reduce((n,item)=>n+(item.count||1),0)} 处）</summary>
+    <ul>${terms.map(item => `<li>${esc(item.slide ? '第 ' + item.slide + ' 页' : item.locator)} · ${esc(item.source)} → ${esc(item.standard)}${item.count>1?' × '+item.count:''}</li>`).join('')}</ul></details>` : ''
   const warnings = notes.length ? `<details class="output-notes"><summary>查看处理提示（${notes.length} 项）</summary>
     <ul>${notes.map(note => `<li>${note.slide ? '第 ' + note.slide + ' 页 · ' : ''}${esc(note.reason)} ${esc(note.text)}</li>`).join('')}</ul></details>` : ''
   const comparison = file.comparison_id ? `<button class="btn ghost sm comparison-button" data-comparison="${file.comparison_id}">${PageComparison.buttonContent}</button>` : ''
@@ -719,7 +949,7 @@ function translationFileCard(file, index) {
       ${status.length ? `<p class="hint">${status.join(' · ')}</p>` : ''}
     </div>
     <div class="row-actions"><button class="btn primary sm" data-open="${index}">打开译文</button>${comparison}<button class="btn ghost sm" data-folder="${index}">所在位置</button></div></div>
-    ${issues}${warnings}${file.layout_warnings?.length ? `<div class="output-notes">${layoutWarningMarkup(file.layout_warnings)}</div>` : ''}
+    ${issues}${terminology}${warnings}${file.layout_warnings?.length ? `<div class="output-notes">${layoutWarningMarkup(file.layout_warnings)}</div>` : ''}
   </li>`
 }
 function translationIssue(issue) {
@@ -745,8 +975,11 @@ async function resumeHistoryTask(row) {
   if (!await confirmResultNavigation('将从本机断点继续处理这项任务，已保存的输出文件保留。','继续任务')) return
   const data = await callApi('GET','/api/history/'+encodeURIComponent(row.id)+'/resume')
   setWorkArea('documents')
-  state.direction = data.direction || 'zh-en'
-  setMode(data.kind === 'check' ? 'check' : 'translate')
+  setMode(data.kind === 'check' ? 'check' : data.paths.every(DocumentInput.image) ? 'image' : 'translate')
+  if (data.kind === 'check') state.checkDirection = data.direction || 'zh-en'
+  else if (data.translation_engine === 'offline') state.offlineDirection = data.direction || 'zh-en'
+  else state.direction = data.direction || 'zh-en'
+  setMode(state.mode)
   await runTask(false,data)
 }
 action('failureResume',()=>resumeHistoryTask(state.job))

@@ -48,5 +48,10 @@ window.StarDocumentLanguages = (() => {
     }
     return direction(src,dst)
   }
-  return { names, pair, direction, configure, configurePair, targetAvailable, preferredTarget }
+  function mismatchMessage({ source, target, files }) {
+    const details = files.slice(0, 6).map(item => item.file + ' · ' + item.language)
+    if (files.length > 6) details.push('另有 ' + (files.length - 6) + ' 份文件语言不符')
+    return ['当前方向为 ' + source + ' → ' + target + '。以下文件的主要语言与所选来源语种不同。', ...details].join('\n')
+  }
+  return { names, pair, direction, configure, configurePair, targetAvailable, preferredTarget, mismatchMessage }
 })()

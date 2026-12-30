@@ -45,6 +45,37 @@ class TerminologyTests(unittest.TestCase):
             return terms.augment([segment],glossary or Glossary([]),[],stats,aligned_sources={'p0':source},
                 source_language=src,target_language=dst,client=model,cancel=threading.Event(),workers=1)
 
+    def test_bold_interface_names_are_separate_from_verbs_and_reused_across_tasks(self):
+        from backend import ui_labels
+        from docx import Document
+        from unittest.mock import Mock
+        source, draft = self.root/'source.docx', self.root/'draft.docx'
+        reference = {'entries':[{'terms':{'en-US':'save','ja-JP':'保存'}}]}
+        def write(path, label, other, prefix, verb):
+            doc = Document()
+            p = doc.add_paragraph(prefix)
+            p.add_run(label).bold = True
+            p.add_run(verb)
+            p = doc.add_paragraph(prefix)
+            p.add_run(other).bold = True
+            p.add_run('.')
+            doc.save(path)
+        write(source,'Save','Quick View','Select ',' to save settings.')
+        model = Mock()
+        model.chat_json.return_value = {'labels':{'quick view':'クイック表示'}}
+        with patch('backend.ui_labels.store.data_dir',return_value=self.root), \
+             patch('backend.ui_labels.store.active_path',return_value=self.root/'lexicon.json'):
+            for other in ('Quick View','簡易表示'):
+                write(draft,'Save',other,'選択：','で設定を保存します。')
+                segments = extract(str(draft))
+                sources = {s.id:t.text for s,t in zip(segments,extract(str(source)))}
+                findings = ui_labels.document_labels(segments,sources,source,Glossary([]),reference,
+                                                      'en-US','ja-JP',model,threading.Event())
+                self.assertEqual([(f.found_text,f.suggested) for f in findings],
+                                 [('Save','保存'),(other,'クイック表示')])
+            self.assertEqual(model.chat_json.call_count,1)
+            self.assertEqual(ui_labels.remembered(source,'en-US','ko'),{})
+
     def test_term_missing_from_current_translation_is_checked_against_original(self):
         model=TermModel();findings,stats=self.audit(model)
         self.assertEqual(model.term_calls,1);self.assertEqual(stats['terminology_status'],'complete')

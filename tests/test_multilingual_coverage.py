@@ -9,6 +9,45 @@ from backend.multilingual_quality import LanguageReview,IncompleteLanguageReview
 from backend.translation_retry import repaired_pages
 
 class CoverageTests(unittest.TestCase):
+    def test_short_slide_lines_repair_only_when_a_line_is_lost_or_left_in_english(self):
+        from backend.multilingual_documents import repair_slide_lines
+        from unittest.mock import Mock
+        model=Mock()
+        model.chat_json.return_value={'translation':'ソフトウェア\n体験'}
+        source='Software\vExperience'
+        for draft in ['ソフトウェア','ソフトウェア\vExperience','ソフトウェア\v体験']:
+            result=repair_slide_lines(model,source,draft,'en-US','ja-JP',None,[])
+            self.assertEqual(result.splitlines(),['ソフトウェア','体験'])
+        self.assertEqual(model.chat_json.call_count,2)
+
+    def test_step_boundaries_are_inserted_across_style_runs_only_once(self):
+        from backend.replacer.word_layout import apply_breaks
+        runs=[{'id':0,'text':'端子を選択します。次に'},{'id':1,'text':'設定を確認します。'}]
+        plan={'break_before':['次に設定','ます。','存在しない文字']}
+        result=apply_breaks(runs,plan)
+        self.assertEqual(result[0]['text'],'端子を選択します。\n次に')
+        self.assertEqual(apply_breaks(result,plan),result)
+        self.assertEqual(apply_breaks(runs,{}),runs)
+
+    def test_word_layout_review_handles_missing_plan_without_matching_step_labels(self):
+        from backend.replacer.word_layout import review_word_layout
+        from docx import Document
+        from unittest.mock import Mock
+        doc=Document()
+        p=doc.add_paragraph('電源を入れる　ランプ')
+        p.add_run('を確認する').bold=True
+        body=doc.add_paragraph('ランプは緑です。異常時は赤です。')
+        sources={'a':SimpleNamespace(text='Power on   Check the indicator'),
+                 'b':SimpleNamespace(text='The light is green. It turns red on error.')}
+        model=Mock()
+        model.chat_json.return_value={'items':[{'id':0,'break_before':['ランプを確認']}]}
+        issues=review_word_layout(model,{'a':p,'b':body},sources,{'a':{},'b':{}},None,None)
+        self.assertEqual(issues,[])
+        self.assertEqual(model.chat_json.call_count,1)
+        self.assertEqual(p.text,'電源を入れる　\nランプを確認する')
+        self.assertTrue(p.runs[1].bold)
+        self.assertEqual(body.text,'ランプは緑です。異常時は赤です。')
+
     def test_document_validation_protects_links_and_does_not_reject_quantity_differences(self):
         from backend.multilingual_documents import content_validate
 

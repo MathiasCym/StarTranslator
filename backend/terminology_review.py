@@ -28,12 +28,34 @@ def normal(value):
     return unicodedata.normalize('NFKC',value).casefold()
 
 
-def contains(text,word):
+def adds_foreign_words(original, revised, language):
+    """Keep existing product names and abbreviations in same-language review."""
+    if language not in ('zh-CN', 'zh-Hant-TW', 'ko', 'ja-JP'):
+        return False
+    from collections import Counter
+    def words(text):
+        return Counter(re.findall(r'[a-z]+', normal(prose(text))))
+    return bool(words(revised) - words(original))
+
+
+def _contains_normalized(text,word):
     value=normal(word.strip())
-    if not value:return False
+    if not value or value not in text:return False
     pattern=re.escape(value)
     if re.search('[A-Za-z]',value):pattern=r'(?<![A-Za-z0-9_])'+pattern+r'(?![A-Za-z0-9_])'
-    return bool(re.search(pattern,normal(prose(text))))
+    return bool(re.search(pattern,text))
+
+
+def contains(text,word):
+    return _contains_normalized(normal(prose(text)),word)
+
+
+def _local_standards(glossary):
+    standards = {}
+    for entry in glossary.entries:
+        if entry.priority == 1:
+            standards.setdefault(normal(entry.zh), entry)
+    return standards
 
 
 def term_intervals(value,words):
@@ -71,12 +93,15 @@ def target_forms(words, language):
     return forms
 
 
-def requirements(source,current,glossary,reference,src,dst,*,confirmed=None):
+def requirements(source,current,glossary,reference,src,dst,*,confirmed=None,local_standards=None):
     candidates={}
+    searchable = normal(prose(source or current))
+    if source and dst == 'en-US' and local_standards is None:
+        local_standards = _local_standards(glossary)
     contextual = english_senses() if dst=='en-US' and (src in ('zh-CN','zh-Hant-TW') or not source) else ()
     scoped_anchors = {anchor for entry in contextual for anchor in sense_anchors(entry)}
     def add(anchor,targets,origin,aliases=(),wrong=(),note='',concept='',verify_sense=False):
-        if not anchor or not any(targets) or not contains(source or current,anchor):return
+        if not anchor or not any(targets) or not _contains_normalized(searchable,anchor):return
         key=(normal(anchor),concept) if concept else normal(anchor)
         row=candidates.setdefault(key,{'source':anchor,'targets':[],'aliases':[],'wrong_variants':[],'origin':origin,'note':note,'reference_english':concept})
         if verify_sense:row['核对两种词义的实际对应位置']=True
@@ -89,13 +114,13 @@ def requirements(source,current,glossary,reference,src,dst,*,confirmed=None):
             if source and src=='zh-CN':add(entry.zh,[entry.en],'本机已确认词库',entry.variants,note=entry.note)
             else:
                 for form in entry.all_forms():add(form,[entry.en],'本机已确认词库',entry.variants,note=entry.note)
-        elif dst=='zh-CN':
+        elif dst=='zh-CN' and source:
             for form in entry.all_forms():add(form,[entry.zh],'本机已确认词库',note=entry.note)
     for row in reference.get('entries',[]):
         terms=row.get('terms',{});target=terms.get(dst)
         if not target:continue
         if terms.get(src) in scoped_anchors or terms.get('zh-CN') in scoped_anchors:continue
-        if not source and dst in ('en-US','zh-CN'):continue
+        if not source and dst=='en-US':continue
         maintained=row.get('maintenance',{}).get(dst,{})
         if maintained and maintained.get('priority')!=1:continue
         aliases=maintained.get('variants',[]);wrong=maintained.get('wrong_variants',[])
@@ -103,7 +128,7 @@ def requirements(source,current,glossary,reference,src,dst,*,confirmed=None):
         note='\n'.join(v for v in (maintained.get('note',''),row.get('guidance',{}).get('note','')) if v)
         concept=terms.get('en-US','') if dst not in ('en-US','zh-CN') else ''
         if source and dst=='en-US':
-            local=next((entry for entry in glossary.entries if entry.priority==1 and normal(entry.zh)==normal(terms.get('zh-CN',''))),None)
+            local=local_standards.get(normal(terms.get('zh-CN','')))
             if local:target=local.en;aliases=local.variants
         if source and src:
             anchor=terms.get(src)
@@ -115,8 +140,9 @@ def requirements(source,current,glossary,reference,src,dst,*,confirmed=None):
             # A task's source selector must not hide literal English terms.
             if src!='en-US':add(terms.get('en-US'),[target],origin,aliases,wrong,note,concept)
         elif not source:
-            for language,anchor in terms.items():
-                if language!=dst:add(anchor,[target],origin,aliases,wrong,note,concept)
+            if dst!='zh-CN':
+                for language,anchor in terms.items():
+                    if language!=dst:add(anchor,[target],origin,aliases,wrong,note,concept)
             # Independent review has no aligned original. Maintained target-
             # language errors must still be discoverable in the actual text.
             for form in wrong:add(form,[target],origin,aliases,wrong,note,concept)
@@ -192,7 +218,22 @@ def augment(segments,glossary,findings,stats,*,source_language=None,target_langu
         reference={'entries':[]};catalog_error=str(error)
         stats.setdefault('warnings',[]).append('官方术语检查未完成：'+catalog_error)
     sources=aligned_sources or (references.aligned_sources(segments) if hasattr(references,'aligned_sources') else {})
+    from .ui_labels import document_labels
+    label_findings = document_labels(segments, sources, checkpoint_origin, glossary, reference, src, dst, client, cancel)
+    for label in label_findings:
+        existing = next((f for f in findings if f.segment_id == label.segment_id and
+                         f.found_text == label.found_text and f.suggested == label.suggested), None)
+        if existing:
+            existing.terminology_standard = True
+        else:
+            findings.append(label)
+            stats['llm_hits'] = stats.get('llm_hits',0)+1
+            if on_finding:
+                on_finding([label.to_dict()])
+    if label_findings:
+        stats['findings'] = len(findings)
     work=[];examples={}
+    local_standards = _local_standards(glossary) if dst == 'en-US' else None
 
     def term_key(segment,row):
         return (segment.file_path or segment.file,normal(row['source']),
@@ -202,7 +243,8 @@ def augment(segments,glossary,findings,stats,*,source_language=None,target_langu
         if not segment.editable:continue
         source=sources.get(segment.id,'')
         confirmed=[]
-        rows=requirements(source,segment.text,glossary,reference,src,dst,confirmed=confirmed)
+        rows=requirements(source,segment.text,glossary,reference,src,dst,confirmed=confirmed,
+                          local_standards=local_standards)
         for row in confirmed:
             uses=examples.setdefault(term_key(segment,row),[])
             example={'对应原文':source[:240],'译文':segment.text[:240]}
@@ -235,7 +277,11 @@ def augment(segments,glossary,findings,stats,*,source_language=None,target_langu
                          if term_key(segment,row) in examples else row for row in rows]
         payload={'目标语言':dst,'对应原文':source,'当前译文':segment.text,'术语待核对':contextual_rows,
                  '语境':'\n'.join(s.text for s in context.neighbors(segment))[:5000]}
-        key=['v1','@draft' if checkpoint_origin else segment.file_path,segment.locator,payload]
+        pending_terms = [f for f in findings if f.segment_id==segment.id and f.kind=='term'
+                         and f.editable and not f.terminology_standard]
+        if pending_terms:
+            payload['待核实的审校建议']=[{'原词':f.found_text,'建议':f.suggested} for f in pending_terms]
+        key=['v2','@draft' if checkpoint_origin else segment.file_path,segment.locator,payload]
         answer=checkpoint.get(key) if checkpoint else None
         adjudication=None
         missing_terms=False
@@ -250,6 +296,8 @@ def augment(segments,glossary,findings,stats,*,source_language=None,target_langu
                         **({'待独立裁定的术语判断':adjudication} if attempt==2 else {})},ensure_ascii=False),
                         system='这是文档校对阶段的术语检查。逐项核对清单，不能只审语法后返回空结果。'
                         '先确认原文是否确实使用该词条含义与领域，不能将工程术语强加给财务或日常表达。'
+                        '先理解完整短语在句中或表头的含义，再判断单词是否适用。若一项建议覆盖多个词条，逐项独立判断，保留不适用词条对应的原有译法。'
+                        '同一词在按钮名和动作描述中分别核对，按钮名应与界面标签一致，勿用动词的译法抵消按钮名缺失。'
                         '结合本文件其他位置的用法核对指向同一对象的术语及其拼写。相同字面在不同语境可有不同含义，只有所指相同时才统一用法。'
                         '实际译文已采用清单允许别名、正常词形（包括英语正常复数）或允许保留的品牌人名拼写时，返回acceptable并说明。清单之外仅仅意思相近，不代表符合已确认标准，应提出规范建议。逐次核对原文多次出现的位置，不能因为一处已正确就漏掉另一处错译。'
                         '日语、韩语的动词或形容词正常活用可以没有词典原形的完整字串；需辨别词形与不同词义，不能把句中的活用改成语法错误的原形。'
@@ -265,6 +313,9 @@ def augment(segments,glossary,findings,stats,*,source_language=None,target_langu
                           '不在本次术语范围内的语义或表达修改由全文审校处理。若术语确实适用且译错，只返回清单内允许的替换。'
                           if attempt==2 else ''),max_tokens=6000,**({'thinking':True} if attempt==2 and getattr(client,'supports_thinking_mode',False) is True else {}))
                 accepted=decisions(answer,rows,segment.text,whole_paragraph=whole,target_language=dst)
+                if not source:
+                    accepted = [s for s in accepted if not adds_foreign_words(
+                        s['original'], s['replacement'], dst)]
                 for suggestion in accepted:
                     revised=segment.text.replace(suggestion['original'],suggestion['replacement'],1)
                     from .translation_policy import validate_document_text

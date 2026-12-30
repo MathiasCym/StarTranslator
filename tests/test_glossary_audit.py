@@ -37,7 +37,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(sum(e['zh']=='全灰阶校正' for e in entries), 1)
         self.assertEqual(audit.merge(entries)[0], entries)
         g = Glossary([GlossaryEntry(**e) for e in entries])
-        seg = Segment(id='1',file='test.docx',para=1,locator={},text='300 nits, 30 lux, point-by-point calibration, per-pixel calibration.')
+        seg = Segment(id='1',file='test.docx',para=1,locator='body/0',text='300 nits, 30 lux, point-by-point calibration, per-pixel calibration.')
         self.assertEqual(check_rules([seg], g), [])
 
     def test_migration_keeps_team_content_and_backups_once(self):

@@ -389,6 +389,7 @@ ipcMain.handle('open-file', async (_evt, filePath) => {
 })
 
 ipcMain.handle('pick-files', () => pickCustom({ title: '选择要处理的文档', mode: 'open', multiple: true, extensions: require('./renderer/document-input').extensions }))
+ipcMain.handle('pick-images', () => pickCustom({ title: '选择图片', mode: 'open', multiple: true, extensions: require('./renderer/document-input').images }))
 ipcMain.handle('pick-offline-pack', () => pickCustom({ title: '选择离线语言包', mode: 'open', multiple: false, extensions: ['zip'] }))
 ipcMain.handle('pick-glossary', () => pickCustom({ title: '选择术语表', mode: 'open', multiple: true, extensions: ['xlsx', 'xlsm', 'csv', 'tsv', 'json'] }))
 ipcMain.handle('export-glossary-path', async (_evt, format) => {
@@ -432,7 +433,7 @@ ipcMain.handle('window-close-answer', (event, token, accepted) => windowCloseGua
 
 /* ---------- 导出目录 ---------- */
 ipcMain.handle('pick-directory', async (_evt, defaultPath) => {
-  const paths = await pickCustom({ title: '选择导出位置', mode: 'directory', directory: defaultPath || '', extensions: [] })
+  const paths = await pickCustom({ title: '选择保存位置', mode: 'directory', directory: defaultPath || '', extensions: [] })
   return paths[0] || ''
 })
 /* ---------- 术语表来源持久化 ---------- */

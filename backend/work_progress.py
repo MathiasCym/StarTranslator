@@ -12,7 +12,7 @@ BUDGETS = {
         'format_model_1': (93, 2), 'format_model_2': (95, 2),
         # PDF-to-Word has a separate final page audit instead of PPT inspection.
         'preflight_output': (79, 2), 'final_audit': (81, 16),
-        'validate': (97, 1), 'publish': (98, 1), 'export': (98, 1),
+        'validate': (97, 1), 'final_image_text': (97, 1), 'publish': (98, 1), 'export': (98, 1),
     },
     'translate': {
         'preparing': (0, 2), 'translate': (2, 33), 'repair': (35, 10),
@@ -28,7 +28,7 @@ BUDGETS = {
 OFFLINE_COMBINED = {'preparing': (0, 2), 'translate': (2, 70), 'layout': (72, 4),
     'check': (76, 12), 'replace': (88, 4), 'final_layout': (92, 2), 'write': (94, 2),
     'preflight_output': (96, 1), 'validate': (96, 1), 'final_audit': (97, 1),
-    'publish': (98, 1), 'export': (98, 1)}
+    'final_image_text': (97, 1), 'publish': (98, 1), 'export': (98, 1)}
 
 LABELS = {
     'terminology': '术语逐项复核', 'replace': '自动应用已校验修改',
@@ -37,10 +37,11 @@ LABELS = {
     'format_rerender': '渲染有变化的页面', 'format_model_1': '调整页复核',
     'format_model_2': '调整页复核', 'validate': '输出完整性复查',
     'preflight_output': '输出结构复查', 'final_layout': '调整最终排版',
-    'final_audit': '最终文件逐页复查', 'publish': '保存已验证文件',
+    'final_audit': '最终文件逐页复查', 'final_image_text': '保存前处理图片文字', 'publish': '保存已验证文件',
 }
 
-UNITS = {'terminology': '组', 'replace': '处', 'image_text': '张', 'output_check': '页', 'final_audit': '页'}
+UNITS = {'terminology': '组', 'replace': '处', 'image_text': '张', 'final_image_text': '张',
+         'output_check': '页', 'final_audit': '页'}
 
 
 class WorkProgress:
