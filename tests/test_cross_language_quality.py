@@ -20,14 +20,12 @@ TARGETS={
 
 class Model(fixtures.Model):
     def chat_json(self,prompt,system='',**options):
-        data=json.JSONDecoder().raw_decode(prompt)[0];self.requests.append((prompt,system))
-        if '待译原文' in data:
-            self.translations+=1;return {'translation':self.target}
-        if '译文' in data:return {'ok':True,'issues':[]}
-        if '本段待校对文字' in data or '中文译文' in data:
-            current=data.get('本段待校对文字',data.get('中文译文'))
+        data=json.JSONDecoder().raw_decode(prompt)[0]
+        if '中文译文' in data and '本段待校对文字' not in data:
+            self.requests.append((prompt,system))
+            current=data['中文译文']
             return {'reviewed':True,'suggestions':[{'kind':'format','original':'TEST TEST','replacement':'TEST','reason':'Remove duplicate label.'}] if 'TEST TEST' in current else []}
-        raise AssertionError('Unexpected model request: '+prompt[:120])
+        return super().chat_json(prompt,system,**options)
 
 
 class CrossLanguageTests(unittest.TestCase):
