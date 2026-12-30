@@ -173,7 +173,7 @@ def translate_document(path, output_dir, direction, cancel, progress=None, activ
     from .extract.office import open_office
     from .formats import output_extension
     from .glossary.store import fingerprint
-    from .replacer.pptx_layout import capture_layout, fit_document
+    from .replacer.pptx_layout import capture_layout
     from .replacer.pptx_package import save_office
     from .replacer.styled_text import style_groups, anchored_runs, write_styled
     from .translation import check_cancel, output_path, OUTPUT_LOCK
@@ -246,23 +246,21 @@ def translate_document(path, output_dir, direction, cancel, progress=None, activ
                 'source_text': segment.text, 'translation': paragraph.text, 'reason': str(error), 'retained_source': True})
         if progress:progress(index, len(todo))
     pending = ensure_coverage(todo, [*changed, *unchanged], pending, by_locator)
-    from .document_translation_core import finalize_document_text
-    style_warnings.extend(finalize_document_text(path,document,by_locator,segments,changed,
-        dst,None,checkpoint,cancel))
+    from .document_translation_core import collect_saved_layout, finalize_document_text
+    adjustments, fitting = finalize_document_text(
+        path, document, by_locator, segments, changed, dst, None, checkpoint, cancel,
+        original_layout=layout)
     translated = len(changed) + len(unchanged)
-    from .multilingual_typography import apply as apply_typography
-    apply_typography(document, paragraphs, set(changed), dst)
     if dst in ('en-US','ko') and Path(path).suffix.lower()=='.docx':
         from .extract.word_numbering import english_numbering
         english_numbering(document)
-    adjustments, fitting = fit_document(document, changed, layout) if is_ppt else ([],[])
     if activity:activity('layout', '正在保存离线译稿', 0, 0)
     with OUTPUT_LOCK:
         destination = output_path(path, output_dir, document_languages.SUFFIXES[dst]+('_Draft' if pending else ''))
         with tempfile.TemporaryDirectory(prefix='star-offline-',dir=destination.parent) as folder:
             staged = Path(folder) / ('offline'+output_extension(path))
             save_office(path, document, staged, changed)
-            fitting += getattr(document, '_star_pdf_layout_warnings', [])
+            collect_saved_layout(document, adjustments, fitting)
             def guard():
                 check_cancel(cancel)
                 if fingerprint(path) != before:

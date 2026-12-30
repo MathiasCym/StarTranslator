@@ -27,6 +27,9 @@ def worker(config_file,mode):
             self.provider='compatible';self.base_url='http://127.0.0.1:1/v1'
             self.model='crash-recovery-fixture';self.api_format='openai';self.calls=[]
         def chat_json(self,prompt,system='',**options):
+            from backend.replacer.word_layout import LAYOUT_REVIEW
+            if system == LAYOUT_REVIEW:
+                return {'items': []}
             if '复核' in system and '"ok"' in system:
                 return {'ok':True,'issues':[]}
             if '待译原文' in prompt and prompt.startswith('{'):

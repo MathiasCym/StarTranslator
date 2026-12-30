@@ -13,7 +13,7 @@ from .translation_policy import PARAGRAPH_INSTRUCTION, ParagraphBoundaryError, v
 from .document_input import validate_document_input
 from .replacer.styled_text import style_groups, slice_groups, response_runs, write_styled, anchored_runs, best_effort_runs, StyleMappingError
 from .replacer.pptx_package import save_office
-from .replacer.pptx_layout import fit_document, capture_layout
+from .replacer.pptx_layout import capture_layout
 from .replacer.pptx_style_manifest import capture_styles,verify_styles
 from .translation_residual import repair_residual
 from .text_integrity import CHINESE, contains_chinese
@@ -587,16 +587,12 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
                 'source_text':seg.text,'translation':current,
                 'reason':'该处仍有中文：'+(seg.not_editable_reason or '模型未完成补译，已保留内容。'),
                 'retained_source':True})
-    from .document_translation_core import finalize_document_text
-    text_warnings = finalize_document_text(path,document,by_locator,segments,changed,
-        'en-US',client,checkpoint,cancel,mode=translation_mode)
+    from .document_translation_core import collect_saved_layout, finalize_document_text
     untranslated = len(remaining)
     notify('layout','正在适配文字排版，协调同页字号、行距与局部强调')
-    layout_adjustments,layout_warnings=fit_document(document,changed,original_layout) if is_pptx else ([],[])
-    if Path(path).suffix.lower() == '.docx':
-        from .replacer.word_layout import fit_word_tables
-        layout_warnings += text_warnings
-        layout_adjustments += fit_word_tables(document)
+    layout_adjustments, layout_warnings = finalize_document_text(
+        path, document, by_locator, segments, changed, 'en-US', client, checkpoint, cancel,
+        mode=translation_mode, original_layout=original_layout)
     # Finish the whole document in private staging before choosing/publishing its name.
     with tempfile.TemporaryDirectory(prefix='star-translation-private-') as tmp:
         staged=Path(tmp)/('translated'+Path(path).suffix if is_pptx else 'translated'+__import__('backend.formats',fromlist=['output_extension']).output_extension(path))
@@ -612,12 +608,7 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
             pdf_manifest=manifest(document.document)
         notify('layout','正在写入译文，保留原有图片、图表与对象位置')
         save_office(path,document,staged,changed)
-        layout_warnings += getattr(document, '_star_pdf_layout_warnings', [])
-        reference_warnings=getattr(document,'_star_reference_warnings',[])
-        layout_warnings+=reference_warnings
-        if Path(path).suffix.lower()=='.docx':
-            box_adjustments,box_warnings=getattr(document,'_star_word_layout_result',([],[]))
-            layout_adjustments+=box_adjustments;layout_warnings+=box_warnings
+        collect_saved_layout(document, layout_adjustments, layout_warnings)
         visual_warnings=[];visual_audit={'status':'pending' if defer_visual else 'not_requested'}
         if is_pptx:
             visual_warnings,visual_adjustments=([],[]) if defer_visual else review_pptx(path,staged,document,changed,original_layout,client,cancel,workers=workers,
@@ -682,7 +673,7 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
             'format_review':visual_audit if is_pptx else None,
             'image_review':image_review,
             'pdf_manifest':pdf_manifest,'output_audit':output_audit,
-            'reference_warnings':reference_warnings,
+            'reference_warnings':getattr(document, '_star_reference_warnings', []),
             'comparison_id':__import__('backend.comparison',fromlist=['safe_create']).safe_create(segments,by_locator,path,destination),
             'total':len(todo), 'untranslated':untranslated, 'needs_review':pending_count, 'translation_mode':translation_mode,
             'review_items':review_items, 'status':'needs_review' if pending_count else 'complete',

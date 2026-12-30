@@ -241,7 +241,7 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
     from . import officecli_bridge
     from .formats import output_extension
     from .document_context import DocumentContext
-    from .replacer.pptx_layout import capture_layout,fit_document
+    from .replacer.pptx_layout import capture_layout
     from .replacer.pptx_style_manifest import capture_styles,verify_styles
     from .pptx_visual_review import review_pptx
     from .parameter_notation import is_pptx_field, is_model_list
@@ -505,19 +505,17 @@ def translate_file(path,glossary,references,output_dir=None,client=None,progress
     if dst in ('en-US','ko') and hasattr(document,'_star_word_text_parts'):
         from .extract.word_numbering import english_numbering
         english_numbering(document)
-    from .document_translation_core import finalize_document_text
+    from .document_translation_core import collect_saved_layout, finalize_document_text
     if is_word:
         notify('layout','正在复查段落中的独立操作项和分行位置')
-    issues.extend(finalize_document_text(path,document,by_locator,segments,changed,
-        dst,client,checkpoint,cancel,alignment=alignment,word_plans=word_plans,mode=mode))
-    from .multilingual_typography import apply as apply_typography
-    apply_typography(document,paragraphs,set(changed),dst)
-    adjustments,layout=fit_document(document,changed,original) if is_ppt else ([],[])
+    adjustments, layout = finalize_document_text(
+        path, document, by_locator, segments, changed, dst, client, checkpoint, cancel,
+        alignment=alignment, word_plans=word_plans, mode=mode, original_layout=original)
     visual={'status':'pending' if is_ppt and defer_visual else 'not_requested'}
     with tempfile.TemporaryDirectory(prefix='star-multilingual-') as folder:
         staged=Path(folder)/('translated'+output_extension(path))
         notify('layout','正在写入译文，保留图片、超链接与局部格式');save_office(path,document,staged,changed)
-        layout += getattr(document, '_star_pdf_layout_warnings', [])
+        collect_saved_layout(document, adjustments, layout)
         if is_ppt:
             if not defer_visual:
                 warnings,changes=review_pptx(path,staged,document,changed,original,client,cancel,workers=workers,

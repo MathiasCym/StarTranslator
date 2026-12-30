@@ -452,12 +452,18 @@ class SharedAdapterTests(unittest.TestCase):
             def chat_json_recoverable(self,*args,**kwargs):return [],False
             def chat_json(self,*args,**kwargs):
                 prompt=args[0]
+                from backend.replacer.word_layout import LAYOUT_REVIEW
+                if kwargs.get('system') == LAYOUT_REVIEW:
+                    return super().chat_json(*args,**kwargs)
                 if '【待译原文】' in prompt:result={'translation':self.target}
+                elif prompt.startswith('{') and '待译段落' in json.JSONDecoder().raw_decode(prompt)[0]:
+                    result=super().chat_json(*args,**kwargs)
                 elif not prompt.startswith('{'):result=[]
                 elif '中文译文' in json.JSONDecoder().raw_decode(prompt)[0]:result={'reviewed':True,'suggestions':[]}
                 elif '候选及英文原文语境' in json.JSONDecoder().raw_decode(prompt)[0]:result={'people':[]}
                 else:result=super().chat_json(*args,**kwargs)
-                if isinstance(result,dict) and 'translation' in result and not self.failed:
+                if isinstance(result,dict) and ('translation' in result or
+                    any('translation' in item for item in result.get('items', []))) and not self.failed:
                     self.failed=True;error=LLMRequestFailed('synthetic exhausted connection');error.transport_epoch=self.gate.failure();raise error
                 self.gate.success();return result
         for dst in ('en-US','zh-CN','zh-Hant-TW','ja-JP','ko'):

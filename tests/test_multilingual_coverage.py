@@ -44,6 +44,8 @@ class CoverageTests(unittest.TestCase):
         issues=review_word_layout(model,{'a':p,'b':body},sources,{'a':{},'b':{}},None,None)
         self.assertEqual(issues,[])
         self.assertEqual(model.chat_json.call_count,1)
+        payload=json.loads(model.chat_json.call_args.args[0])
+        self.assertEqual([row['source'] for row in payload],[sources['a'].text,sources['b'].text])
         self.assertEqual(p.text,'電源を入れる　\nランプを確認する')
         self.assertTrue(p.runs[1].bold)
         self.assertEqual(body.text,'ランプは緑です。異常時は赤です。')

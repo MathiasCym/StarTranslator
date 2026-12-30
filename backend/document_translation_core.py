@@ -9,12 +9,15 @@ from .document_parallel import ordered_pages
 
 
 def finalize_document_text(path, document, paragraphs, segments, changed, target_language,
-                           client, checkpoint, cancel, *, alignment=(), word_plans=None, mode='faithful'):
+                           client, checkpoint, cancel, *, alignment=(), word_plans=None,
+                           mode='faithful', original_layout=None):
     """Finalize translated text on the document owner thread for every direction."""
     from .name_consistency import normalize_document
 
     normalize_document(paragraphs, changed, target_language, (s.text for s in segments))
     warnings = []
+    adjustments = []
+    suffix = Path(path).suffix.lower()
     if getattr(document, '_star_direct_pdf', False):
         from .pdf_direct import restore_series
         for locator in changed:
@@ -25,19 +28,36 @@ def finalize_document_text(path, document, paragraphs, segments, changed, target
         if mode == 'compressed' and client is not None:
             from .pdf_direct import compact_to_fit
             compact_to_fit(document, paragraphs, changed, target_language, client, cancel, checkpoint)
-    if Path(path).suffix.lower() == '.docx':
-        from .replacer.word_layout import correct_caption_levels, review_word_layout
+    if suffix == '.docx':
+        from .replacer.word_layout import correct_caption_levels, fit_word_tables, review_word_layout
         sources = {s.locator: s for s in segments if s.editable}
         plans = word_plans or {}
         eligible = {loc: plans.get(loc, {}) for loc in changed if loc in sources}
         if client is not None:
             warnings.extend(review_word_layout(client, paragraphs, sources, eligible, checkpoint, cancel))
         correct_caption_levels(document, paragraphs, sources, set(eligible), plans)
+    if suffix in ('.docx', '.pptx'):
+        from .multilingual_typography import apply as apply_typography
+        apply_typography(document, paragraphs.items(), set(changed), target_language)
     from .document_fonts import apply as apply_fonts
     apply_fonts(path, document, changed)
+    if suffix == '.docx':
+        adjustments.extend(fit_word_tables(document))
+    elif suffix == '.pptx':
+        from .replacer.pptx_layout import fit_document
+        adjustments, warnings = fit_document(document, changed, original_layout)
     for row in alignment:
         row['translation'] = paragraphs[row['locator']].text
-    return warnings
+    return adjustments, warnings
+
+
+def collect_saved_layout(document, adjustments, warnings):
+    """Collect results produced by the format writer for every language direction."""
+    warnings.extend(getattr(document, '_star_pdf_layout_warnings', ()))
+    warnings.extend(getattr(document, '_star_reference_warnings', ()))
+    box_adjustments, box_warnings = getattr(document, '_star_word_layout_result', ((), ()))
+    adjustments.extend(box_adjustments)
+    warnings.extend(box_warnings)
 
 
 class IncompleteTranslation(Exception):

@@ -423,6 +423,9 @@ class QualityGateTests(unittest.TestCase):
                 super().__init__(provider='compatible',base_url='http://127.0.0.1:1/v1',model='unit-checkpoint-fixture',api_key='',retries=0)
                 self.calls=0
             def chat_json(self,*args,system='',**kwargs):
+                from backend.replacer.word_layout import LAYOUT_REVIEW
+                if system == LAYOUT_REVIEW:
+                    return {'items': []}
                 self.calls+=1
                 if system.startswith('只核对当前段落'):
                     return {'severity':'critical','source_evidence':'500尼特',

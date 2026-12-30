@@ -143,14 +143,8 @@ def review_word_layout(client, paragraphs, sources, plans, checkpoint, cancel):
             continue
         if _insert_breaks(paragraph, plan):
             continue
-        # A single compact statement has no second item to separate.
-        # Decimal points inside values do not identify a new instruction.
-        import re
-        def compact_statement(value):
-            text = re.sub(r'(?<=\d)\.(?=\d)', '', value.strip()).rstrip('。.!?！？')
-            return len(text) <= 36 and all(c.isalnum() or c.isspace() for c in text)
-        if not plan and compact_statement(source) and compact_statement(paragraph.text):
-            continue
+        # An empty plan means the translator supplied no layout decision.
+        # Only the shared review can distinguish compact instructions from prose.
         if not getattr(client, 'supports_document_batches', False):
             continue
         length = len(source) + len(paragraph.text)

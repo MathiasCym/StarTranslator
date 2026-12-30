@@ -21,7 +21,7 @@ from .text_translation import translate_piece, validate, glossary_context
 from .translation import check_cancel, output_path, OUTPUT_LOCK, translation_chunks, Cancelled
 from .replacer.styled_text import style_groups, slice_groups, response_runs, write_styled, StyleMappingError, dominant_runs, anchored_runs
 from .replacer.pptx_package import save_office
-from .replacer.pptx_layout import capture_layout, fit_document
+from .replacer.pptx_layout import capture_layout
 from .replacer.pptx_style_manifest import capture_styles, verify_styles
 from .replacer.text_runs import editable_paragraph
 from .checkpoints import open_checkpoint, translation_key
@@ -338,17 +338,17 @@ def translate_file(path, glossary, references, output_dir=None, client=None, pro
             alignment.append({'locator':locator,'source':source,'translation':target})
         issues.extend({'locator':locator,'reason':warning} for warning in warnings)
     if store.fingerprint(path) != before: raise ValueError('原稿在翻译期间被修改，请重新加载。')
-    from .document_translation_core import finalize_document_text
-    issues.extend(finalize_document_text(path,document,by_locator,segments,changed,
-        'zh-CN',client,checkpoint,cancel,alignment=alignment,mode=mode))
+    from .document_translation_core import collect_saved_layout, finalize_document_text
+    adjustments, layout = finalize_document_text(
+        path, document, by_locator, segments, changed, 'zh-CN', client, checkpoint, cancel,
+        alignment=alignment, mode=mode, original_layout=original)
     translated_count=len(alignment)  # Layout repair may append additional changed locators.
-    adjustments, layout = fit_document(document, changed, original) if is_ppt else ([], [])
     visual = {'status': 'pending' if is_ppt and defer_visual else 'not_requested'}
     with tempfile.TemporaryDirectory(prefix='star-chinese-') as folder:
         staged = Path(folder) / ('translated' + output_extension(path))
         notify('layout', '正在写入中文译文，保留图片、链接和文字格式')
         save_office(path, document, staged, changed)
-        layout += getattr(document, '_star_pdf_layout_warnings', [])
+        collect_saved_layout(document, adjustments, layout)
         if is_ppt:
             if not defer_visual:
                 visual_warnings, visual_adjustments = review_pptx(path, staged, document, changed, original, client,
